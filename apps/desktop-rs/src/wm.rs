@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use crate::config::{self, Config, PillPosition};
+use crate::config::{self, PillPosition};
 use crate::daemon::GuiCmd;
 use crate::shared::{SharedState, SunsetPhase};
 use crate::tray::{self, Tray};
@@ -22,6 +22,7 @@ pub struct WindowManager {
     shared: Arc<RwLock<SharedState>>,
     tray: RefCell<Option<Tray>>,
     settings: SettingsWindow,
+    pair: PairWindow,
     pill: PillWindow,
     preview: PillPreviewWindow,
     curfew: CurfewWindow,
@@ -48,6 +49,11 @@ pub struct WindowManager {
     /// winddown 倒数归零后的本地升级截止时刻：服务器 T0 广播最晚 1 个轻量 tick
     /// （60s）到达，超过宽限仍未切换则本地升级 T0 打开宵禁窗口
     curfew_escalate_at: Cell<Option<Instant>>,
+    /// 状态切换弹窗当前已展示 prompt 的标识（prompt_id|deadline）：
+    /// 窗口已可见但收到另一个 prompt 时，据此识别并重新配置（清空输入 + 重置 typed）
+    last_ctx_key: RefCell<String>,
+    /// 睡前意图弹窗当前已展示 prompt 的标识（同上）
+    last_ic_key: RefCell<String>,
     gui_cmd_tx: mpsc::Sender<GuiCmd>,
 }
 
@@ -58,6 +64,7 @@ impl WindowManager {
         tray: Option<Tray>,
     ) -> Self {
         let settings = SettingsWindow::new().expect("SettingsWindow");
+        let pair = PairWindow::new().expect("PairWindow");
         let pill = PillWindow::new().expect("PillWindow");
         let preview = PillPreviewWindow::new().expect("PillPreviewWindow");
         let curfew = CurfewWindow::new().expect("CurfewWindow");
@@ -99,7 +106,107 @@ impl WindowManager {
             }
         });
 
-        // ── 设置：保存 ──
+        // ── 配对窗：拖拽 / 关闭（关闭时按 token 状态分叉保存草稿）──
+        pair.on_drag_to({
+            let w = pair.as_weak();
+            move |dx, dy| {
+                if let Some(w) = upgraded(&w, "pair") {
+                    move_window(&w, dx, dy);
+                }
+            }
+        });
+        pair.on_close_requested({
+            let w = pair.as_weak();
+            let tx = gui_cmd_tx.clone();
+            move || {
+                let Some(s) = upgraded(&w, "pair") else { return };
+                let _ = tx.try_send(GuiCmd::PairDraftClose {
+                    server_url: s.get_server_url().trim().to_owned(),
+                    device_name: s.get_device_name().trim().to_owned(),
+                });
+                s.set_submitting(false);
+                hide_win(&s, "pair");
+            }
+        });
+
+        // ── 配对窗：发起配对 ──
+        pair.on_pair_clicked({
+            let w = pair.as_weak();
+            let tx = gui_cmd_tx.clone();
+            move || {
+                let Some(s) = upgraded(&w, "pair") else { return };
+                if s.get_submitting() {
+                    return; // 双保险：UI 已禁用，这里再挡一次
+                }
+                let code = s.get_pair_code().trim().to_owned();
+                if code.is_empty() {
+                    s.set_status_ok(false);
+                    s.set_status_text("请输入 8 位配对码".into());
+                    return;
+                }
+                let server_url = s.get_server_url().trim().to_owned();
+                if server_url.is_empty() {
+                    s.set_status_ok(false);
+                    s.set_status_text("请先填写服务器地址".into());
+                    return;
+                }
+                let device_name = s.get_device_name().trim().to_owned();
+                let device_name = if device_name.is_empty() {
+                    config::default_device_name()
+                } else {
+                    device_name
+                };
+                s.set_status_text("".into());
+                s.set_submitting(true);
+                let _ = tx.try_send(GuiCmd::PairRequest {
+                    server_url,
+                    code,
+                    device_name,
+                });
+            }
+        });
+
+        // ── 配对窗：解除配对（UI 侧已二次确认，这里直接下发）──
+        pair.on_unpair_requested({
+            let tx = gui_cmd_tx.clone();
+            move || {
+                let _ = tx.try_send(GuiCmd::UnpairRequest);
+            }
+        });
+
+        // ── 设置窗：打开配对窗（配对 / 重新配对 / 去配对统一入口）──
+        settings.on_pair_open_requested({
+            let wm_settings = settings.as_weak();
+            let wm_pair = pair.as_weak();
+            let shared = Arc::clone(&shared);
+            move || {
+                let Some(p) = upgraded(&wm_pair, "pair") else { return };
+                // 从设置窗进入：预填当前配置（草稿态，不改配置）
+                let cfg = config::load();
+                let paired = shared.read().map(|g| g.paired).unwrap_or_else(|_| cfg.is_paired());
+                p.set_server_url(cfg.server_url.clone().into());
+                p.set_pair_code("".into());
+                p.set_device_name(
+                    cfg.device_name
+                        .clone()
+                        .unwrap_or_else(config::default_device_name)
+                        .into(),
+                );
+                p.set_paired(paired);
+                p.set_submitting(false);
+                p.set_status_text("".into());
+                p.set_status_ok(false);
+                p.set_unpair_confirm(false);
+                show_win(&p, "pair");
+                p.window().request_redraw();
+                if let Some(hwnd) = winpatch::hwnd_of(p.window()) {
+                    winpatch::activate(hwnd);
+                }
+                let _ = wm_settings; // 两窗并存（配对窗置顶），不隐藏设置窗
+            }
+        });
+
+        // ── 设置：保存（仅 4 个本地开关）──
         let pill_position = Rc::new(Cell::new(config::load().pill_position));
         settings.on_save_clicked({
             let w = settings.as_weak();
@@ -110,21 +217,13 @@ impl WindowManager {
                 let Some(s) = upgraded(&w, "settings") else { return };
                 let pos = PillPosition::from_index(s.get_pill_position());
                 pill_position.set(pos);
-                // v2 数据密钥由配对自动下发，设置窗不再手动编辑，保存时沿用现有配置
-                let prev = config::load();
-                let cfg = Config {
-                    config_version: 1,
-                    server_url: s.get_server_url().trim().to_owned(),
+                // 服务器地址/令牌/设备名由配对流程独占写入，这里只提交本地开关
+                let _ = tx.try_send(GuiCmd::SavePrefs {
                     autostart: s.get_autostart(),
                     tracking_enabled: s.get_tracking_enabled(),
                     notifications_enabled: s.get_notifications_enabled(),
                     pill_position: pos,
-                    data_key: prev.data_key,
-                    token: prev.token,
-                    device_name: prev.device_name,
-                    paired_at: prev.paired_at,
-                };
-                let _ = tx.try_send(GuiCmd::SaveSettings(Box::new(cfg)));
+                });
                 // 保存确认：关闭位置示意窗
                 if let Some(pw) = upgraded(&pw, "pill-preview") {
                     hide_win(&pw, "pill-preview");
@@ -135,37 +234,6 @@ impl WindowManager {
                     if let Some(w2) = upgraded(&w2, "settings") {
                         w2.set_saved(false);
                     }
-                });
-            }
-        });
-
-        // ── 设置：发起配对 ──
-        settings.on_pair_clicked({
-            let w = settings.as_weak();
-            let tx = gui_cmd_tx.clone();
-            move || {
-                let Some(s) = upgraded(&w, "settings") else { return };
-                let code = s.get_pair_code().trim().to_owned();
-                if code.is_empty() {
-                    s.set_pair_status("请输入 8 位配对码".into());
-                    return;
-                }
-                let server_url = s.get_server_url().trim().to_owned();
-                if server_url.is_empty() {
-                    s.set_pair_status("请先填写服务器地址".into());
-                    return;
-                }
-                let device_name = s.get_device_name().trim().to_owned();
-                let device_name = if device_name.is_empty() {
-                    config::default_device_name()
-                } else {
-                    device_name
-                };
-                s.set_pair_status("配对中…".into());
-                let _ = tx.try_send(GuiCmd::PairRequest {
-                    server_url,
-                    code,
-                    device_name,
                 });
             }
         });
@@ -315,6 +383,7 @@ impl WindowManager {
             shared,
             tray: RefCell::new(tray),
             settings,
+            pair,
             pill,
             preview,
             curfew,
@@ -333,6 +402,8 @@ impl WindowManager {
             last_curfew_refresh: Cell::new(None),
             last_pair_invalid: Cell::new(false),
             curfew_escalate_at: Cell::new(None),
+            last_ctx_key: RefCell::new(String::new()),
+            last_ic_key: RefCell::new(String::new()),
             gui_cmd_tx,
         }
     }
@@ -438,34 +509,76 @@ impl WindowManager {
 
     pub fn open_settings(&self) {
         let cfg = config::load();
-        self.settings.set_server_url(cfg.server_url.clone().into());
-        self.settings
-            .set_key_fingerprint(key_fingerprint(cfg.data_key.as_deref()).into());
         self.settings.set_autostart(cfg.autostart);
         self.settings.set_tracking_enabled(cfg.tracking_enabled);
         self.settings.set_notifications_enabled(cfg.notifications_enabled);
         self.settings.set_pill_position(cfg.pill_position.to_index());
-        // 配对区
-        let paired = cfg.is_paired();
-        self.settings.set_paired(paired);
-        let device_name = cfg
-            .device_name
-            .clone()
-            .unwrap_or_else(config::default_device_name);
-        self.settings.set_device_name(device_name.clone().into());
-        self.settings.set_pair_code("".into());
-        self.settings.set_pair_status("".into());
-        self.settings.set_paired_info(
-            format!("{} · {}", device_name, cfg.server_url).into(),
-        );
         self.settings.set_saved(false);
+        self.refresh_pair_status_bar();
         // 防御：每次打开设置时示意窗从隐藏态开始
         hide_win(&self.preview, "pill-preview");
+        fit_window_height(&self.settings, self.settings.get_content_height());
         show_win(&self.settings, "settings");
         self.settings.window().request_redraw();
         if let Some(hwnd) = winpatch::hwnd_of(self.settings.window()) {
             winpatch::activate(hwnd);
         }
+    }
+
+    /// 打开配对窗（首启自动 / 配对失效引导）
+    pub fn open_pair(&self) {
+        let cfg = config::load();
+        let paired = self
+            .shared
+            .read()
+            .map(|g| g.paired)
+            .unwrap_or_else(|_| cfg.is_paired());
+        self.pair.set_server_url(cfg.server_url.clone().into());
+        self.pair.set_pair_code("".into());
+        self.pair.set_device_name(
+            cfg.device_name
+                .clone()
+                .unwrap_or_else(config::default_device_name)
+                .into(),
+        );
+        self.pair.set_paired(paired);
+        self.pair.set_submitting(false);
+        self.pair.set_status_text("".into());
+        self.pair.set_status_ok(false);
+        self.pair.set_unpair_confirm(false);
+        fit_window_height(&self.pair, self.pair.get_content_height());
+        show_win(&self.pair, "pair");
+        self.pair.window().request_redraw();
+        if let Some(hwnd) = winpatch::hwnd_of(self.pair.window()) {
+            winpatch::activate(hwnd);
+        }
+    }
+
+    /// 刷新设置窗配对状态条（被动刷新：仅在已知配置变更点调用，不轮询）
+    fn refresh_pair_status_bar(&self) {
+        let cfg = config::load();
+        let (paired, pair_invalid, connected) = self
+            .shared
+            .read()
+            .map(|g| (g.paired, g.pair_invalid, g.connected))
+            .unwrap_or_else(|_| (cfg.is_paired(), false, false));
+        let device_name = cfg
+            .device_name
+            .clone()
+            .unwrap_or_else(config::default_device_name);
+        let fp = key_fingerprint(cfg.data_key.as_deref());
+        let detail = if fp.is_empty() {
+            cfg.server_url.clone()
+        } else {
+            format!("{} · 密钥 {}", cfg.server_url, fp)
+        };
+
+        self.settings.set_paired(paired);
+        self.settings.set_pair_invalid(pair_invalid);
+        self.settings.set_connected(connected);
+        self.settings.set_device_name(if paired { device_name.into() } else { "".into() });
+        self.settings.set_connection_detail(detail.into());
+        self.settings.set_pair_action_label(if paired { "重新配对" } else { "配对" }.into());
     }
 
     // ─── 1s 同步循环 ─────────────────────────────────────────
@@ -487,7 +600,7 @@ impl WindowManager {
             ),
             Err(_) => return,
         };
-        let (_connected, config_error, user_state, mut phase, target, _queued, _ai_msg, sleep_confirm_until, expires_at, cs_prompt, ic_prompt) = snap;
+        let (connected, config_error, user_state, mut phase, target, _queued, _ai_msg, sleep_confirm_until, expires_at, cs_prompt, ic_prompt) = snap;
 
         // 托盘「写睡前意图」fetch 完成后打开弹窗并预填
         if let Ok(mut g) = self.shared.write() {
@@ -513,7 +626,7 @@ impl WindowManager {
             }
         }
 
-        // 配对操作反馈 → 设置窗状态文字
+        // 配对操作反馈 → 配对窗（可见时）；成功则关配对窗、落脚设置窗
         let pair_status = if let Ok(mut g) = self.shared.write() {
             g.pair_status.take()
         } else {
@@ -524,19 +637,26 @@ impl WindowManager {
                 (Some(ver), true) => format!("配对成功 · 服务器版本 {ver}"),
                 _ => st.message.clone(),
             };
-            self.settings.set_pair_status(text.into());
-            self.settings.set_paired(st.ok);
-            if st.ok {
-                let cfg = config::load();
-                let device_name = cfg
-                    .device_name
-                    .clone()
-                    .unwrap_or_else(config::default_device_name);
-                self.settings.set_paired_info(
-                    format!("{} · {}", device_name, cfg.server_url).into(),
-                );
-                self.settings
-                    .set_key_fingerprint(key_fingerprint(cfg.data_key.as_deref()).into());
+            if st.unpaired {
+                // 解除配对：关配对窗，设置窗状态条回到「未配对」
+                hide_win(&self.pair, "pair");
+                self.refresh_pair_status_bar();
+            } else if self.pair.window().is_visible() {
+                self.pair.set_submitting(false);
+                self.pair.set_status_ok(st.ok);
+                self.pair.set_status_text(text.clone().into());
+                if st.ok {
+                    // 成功后自动关闭配对窗并落脚设置窗（给用户明确确认感）
+                    hide_win(&self.pair, "pair");
+                    self.open_settings();
+                } else {
+                    // 失败：清空一次性配对码，保留地址与设备名便于重试
+                    self.pair.set_pair_code("".into());
+                }
+                self.refresh_pair_status_bar();
+            } else if st.ok {
+                // 配对窗已被用户关闭但请求成功：静默完成，打开设置窗确认
+                self.open_settings();
             }
         }
 
@@ -548,6 +668,7 @@ impl WindowManager {
             .unwrap_or(false);
         if pair_invalid && !self.last_pair_invalid.get() {
             self.open_settings();
+            self.refresh_pair_status_bar();
         }
         self.last_pair_invalid.set(pair_invalid);
 
@@ -569,10 +690,19 @@ impl WindowManager {
 
         // 托盘图标 / tooltip / 气泡通知
         if let Some(tray) = self.tray.borrow_mut().as_mut() {
+            let paired = self.shared.read().map(|g| g.paired).unwrap_or(false);
+            let has_config_error = config_error.is_some();
             tray.set_phase(phase);
             tray.set_state(user_state.as_deref());
+            // 图标只反映真实连接状态：未连接 → 灰底；配置类故障（未配对/失效/密钥错）
+            // 额外在右上角画红色感叹号，提示「需要用户动手」；断网不标红
+            tray.set_status(connected && paired, !paired || has_config_error);
             let tooltip = if phase != SunsetPhase::Off {
                 format!("距就寝还有 {} 分钟", tray::remaining_minutes(target))
+            } else if !paired {
+                "Anchor · 未配对".to_owned()
+            } else if !connected {
+                "Anchor · 未连接".to_owned()
             } else {
                 "Anchor".to_owned()
             };
@@ -587,6 +717,12 @@ impl WindowManager {
 
         self.watch_sunset(phase, target);
         self.watch_sleep_confirm(sleep_confirm_until);
+
+        // 设置窗状态条的 connected 是唯一无被动变更点的字段（WS 任务在 daemon
+        // 线程改 shared），仅在窗口可见时刷新；其余字段走各自的变更点直接推送
+        if self.settings.window().is_visible() {
+            self.settings.set_connected(connected);
+        }
 
         // winddown 倒数归零后的本地升级兜底：remaining_minutes 归零即「到点」，
         // 服务器 T0 广播最晚 1 个轻量 tick（60s）到达，宽限 90s 仍未切换则本地升级
@@ -620,50 +756,71 @@ impl WindowManager {
         self.refresh_curfew_if_needed(phase);
 
         // 状态切换弹窗：正文固定，占位提示随 prompt 注入；超时恒 auto_skip 上报
-        self.watch_prompt_dialog(&self.context_switch, cs_prompt, |win, p| {
-            win.set_body_text("你似乎从工作切换到了其他状态。方便说一下接下来的打算吗？".into());
-            win.set_placeholder_text(p.text.clone().into());
-        }, |wm, p| {
-            let _ = wm.gui_cmd_tx.try_send(GuiCmd::ContextSwitchResponse {
-                prompt_id: p.prompt_id.clone(),
-                action: "auto_skip",
-                text: None,
-            });
-            if let Ok(mut g) = wm.shared.write() {
-                if matches!(&g.context_switch, Some(x) if x.prompt_id == p.prompt_id) {
-                    g.context_switch = None;
+        self.watch_prompt_dialog(
+            &self.context_switch,
+            cs_prompt,
+            &self.last_ctx_key,
+            |win, p| {
+                win.set_body_text(
+                    "你似乎从工作切换到了其他状态。方便说一下接下来的打算吗？".into(),
+                );
+                win.set_placeholder_text(p.text.clone().into());
+            },
+            |wm, p| {
+                let _ = wm.gui_cmd_tx.try_send(GuiCmd::ContextSwitchResponse {
+                    prompt_id: p.prompt_id.clone(),
+                    action: "auto_skip",
+                    text: None,
+                });
+                if let Ok(mut g) = wm.shared.write() {
+                    if matches!(&g.context_switch, Some(x) if x.prompt_id == p.prompt_id) {
+                        g.context_switch = None;
+                    }
                 }
-            }
-        });
+            },
+        );
 
         // 睡前意图弹窗：正文随 prompt 注入，占位固定；prompt_id 空串（本地重开）超时仅本地隐藏
-        self.watch_prompt_dialog(&self.intent_capture, ic_prompt, |win, p| {
-            if p.prompt_id.is_empty() {
-                // 本地重开：有内容 = 修改今日意图，无内容 = 新写
-                win.set_title_text(if p.text.is_empty() { "睡前意图" } else { "修改睡前意图" }.into());
-                win.set_body_text(p.text.clone().into());
-                win.set_input_text(p.text.clone().into());
-            } else {
-                win.set_title_text("睡前意图".into());
-                win.set_body_text(p.text.clone().into());
-                win.set_input_text("".into());
-            }
-            win.set_placeholder_text("例如：明天优先完成 API 文档和 review PR".into());
-        }, |wm, p| {
-            // 本地重开超时（或手动关闭）仅本地清状态，避免 sync 循环重开
-            if let Ok(mut g) = wm.shared.write() {
-                if matches!(&g.intent_capture, Some(x) if x.prompt_id == p.prompt_id) {
-                    g.intent_capture = None;
+        self.watch_prompt_dialog(
+            &self.intent_capture,
+            ic_prompt,
+            &self.last_ic_key,
+            |win, p| {
+                if p.prompt_id.is_empty() {
+                    // 本地重开：有内容 = 修改今日意图，无内容 = 新写
+                    win.set_title_text(
+                        if p.text.is_empty() {
+                            "睡前意图"
+                        } else {
+                            "修改睡前意图"
+                        }
+                        .into(),
+                    );
+                    win.set_body_text(p.text.clone().into());
+                    win.set_input_text(p.text.clone().into());
+                } else {
+                    win.set_title_text("睡前意图".into());
+                    win.set_body_text(p.text.clone().into());
+                    win.set_input_text("".into());
                 }
-            }
-            if p.prompt_id.is_empty() {
-                return;
-            }
-            let _ = wm.gui_cmd_tx.try_send(GuiCmd::IntentCaptureResponse {
-                prompt_id: p.prompt_id.clone(),
-                action: "auto_skip",
-            });
-        });
+                win.set_placeholder_text("例如：明天优先完成 API 文档和 review PR".into());
+            },
+            |wm, p| {
+                // 本地重开超时（或手动关闭）仅本地清状态，避免 sync 循环重开
+                if let Ok(mut g) = wm.shared.write() {
+                    if matches!(&g.intent_capture, Some(x) if x.prompt_id == p.prompt_id) {
+                        g.intent_capture = None;
+                    }
+                }
+                if p.prompt_id.is_empty() {
+                    return;
+                }
+                let _ = wm.gui_cmd_tx.try_send(GuiCmd::IntentCaptureResponse {
+                    prompt_id: p.prompt_id.clone(),
+                    action: "auto_skip",
+                });
+            },
+        );
 
         // pill 倒计时文本 + 位置（设置保存后 1s 内生效）
         if self.pill.window().is_visible() {
@@ -710,10 +867,13 @@ impl WindowManager {
     /// 通用计时弹窗同步：有活跃 prompt 则居中置顶显示；dismiss/响应/到期后销毁。
     /// 未输入时按 deadline 倒计时，到期调用 on_timeout 并隐藏；一旦输入（typed）倒计时停止，只能手动操作。
     /// configure：每次打开前注入动态文本（body/placeholder）。
+    /// last_key：记录本窗当前已展示 prompt 的标识（prompt_id|deadline）；
+    /// 窗口已可见但收到另一个 prompt 时据此重新配置（清空输入 + 重置 typed）。
     fn watch_prompt_dialog(
         &self,
         win: &PromptDialog,
         prompt: Option<crate::shared::PromptDialogState>,
+        last_key: &RefCell<String>,
         configure: impl Fn(&PromptDialog, &crate::shared::PromptDialogState),
         on_timeout: impl Fn(&WindowManager, &crate::shared::PromptDialogState),
     ) {
@@ -724,9 +884,15 @@ impl WindowManager {
 
         match prompt {
             Some(p) => {
-                if !win.window().is_visible() {
+                // prompt_id 对服务端派发的 prompt 唯一；本地重开（空串）靠 deadline 区分
+                let key = format!("{}|{}", p.prompt_id, p.deadline);
+                let same = *last_key.borrow() == key;
+                if !win.window().is_visible() || !same {
+                    // 换了一个 prompt（或首次打开）：重置输入与倒计时状态
                     win.set_typed(false);
+                    win.set_input_text("".into());
                     configure(win, &p);
+                    last_key.replace(key);
                     if let Some((w, h)) = ui::work_area() {
                         win.window().set_position(slint::PhysicalPosition::new(
                             ((w - 420.0) / 2.0) as i32,
@@ -860,6 +1026,8 @@ impl WindowManager {
         self.curfew.set_bedtime(
             format!("{:02}:{:02}", (target / 60) % 24, target % 60).into(),
         );
+        // 清空上次的解锁原因：TextInput 是组件本地状态，hide/show 不会重置
+        self.curfew.set_reason("".into());
         let (w, h) = winpatch::screen_size();
         self.curfew
             .window()
@@ -949,6 +1117,22 @@ fn pill_anchor(pos: PillPosition) -> Option<(i32, i32)> {
         PillPosition::BottomRight => (w - pw - m, h - ph - m),
     };
     Some((x as i32, y as i32))
+}
+
+/// 按内容实际高度设置窗口尺寸（逻辑像素 → 物理像素）。
+/// Slint 的 `Window.height` 只在创建时求值，属性变化不会重算，故由 Rust 在每次
+/// 打开前显式按 `content-height` 设置，既不留白也不裁切
+fn fit_window_height(win: &impl slint::ComponentHandle, content_height: f32) {
+    if content_height <= 0.0 {
+        return;
+    }
+    let window = win.window();
+    let scale = window.scale_factor();
+    let width = window.size().width;
+    window.set_size(slint::PhysicalSize::new(
+        width,
+        (content_height * scale).ceil() as u32,
+    ));
 }
 
 /// 标题栏拖拽：逻辑像素偏移 → 物理像素位移

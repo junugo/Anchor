@@ -3,26 +3,35 @@ import { TitleBar } from "components/title-bar.slint";
 import { AnchorButton } from "components/button.slint";
 import { AnchorCheck } from "components/check-box.slint";
 
-// 设置窗口：仅桌面端自身设置（服务器决策项在 Web 端管理）
+// 设置窗口：仅桌面端自身设置（服务器决策项在 Web 端管理）。
+// 配对表单已拆到独立 PairWindow；本窗只保留「配对状态条 + 本地设置 + 保存」，
+// 高度恒定（两个配对状态共用同一骨架，避免窗口随状态跳变）。
 export component SettingsWindow inherits Window {
     title: "Anchor 设置";
     icon: @image-url("../assets/icon.png");
     no-frame: true;
     width: 400px;
-    // 720px 装不下完整内容（保存按钮被裁），提到 840 小屏若再裁剪需启用 std-widgets 后用 ScrollView
-    height: 840px;
+    // 高度贴合内容（状态条地址行仅在已配对时出现）。
+    // Slint 的 height 只在创建时求值，故 Rust 侧每次内容变化后按 content-height 重设窗口尺寸
+    height: content-height;
     background: transparent;
+    /// 内容实际所需高度（Rust 侧据此精确设置窗口尺寸）
+    out property <length> content-height: frame.preferred-height;
 
-    in-out property <string> server-url: "";
-    in-out property <string> pair-code: "";
-    in-out property <string> device-name: "";
-    // 已配对状态展示：设备名 · 服务器地址（重新配对入口会本地临时置 false 显示输入区）
-    in-out property <bool> paired: false;
-    in property <string> paired-info: "";
-    // 已配对时只读展示数据密钥指纹前 8 位（v2 由配对自动下发，不再手动输入）
-    in property <string> key-fingerprint: "";
-    // 配对操作反馈（成功/失败文案）
-    in property <string> pair-status: "";
+    // ── 配对状态条（由 Rust 在配置变更点被动刷新 + sync 仅刷 connected）──
+    in property <bool> paired: false;
+    /// 配对失效（auth_failed / 4401）：状态条转 danger 并提示重新配对
+    in property <bool> pair-invalid: false;
+    /// WS 连接状态；未配对时恒为 false
+    in property <bool> connected: false;
+    /// 主行设备名（未配对时为空，主行显示「未配对」）
+    in property <string> device-name: "";
+    /// 次行：服务器地址 · 密钥指纹
+    in property <string> connection-detail: "";
+    /// 状态条右侧按钮文案（配对 / 重新配对 / 去配对）
+    in property <string> pair-action-label: "配对";
+
+    // ── 本地设置 ──
     in-out property <bool> autostart: true;
     in-out property <bool> tracking-enabled: true;
     in-out property <bool> notifications-enabled: true;
@@ -33,12 +42,12 @@ export component SettingsWindow inherits Window {
     callback drag-to(length, length);
     callback close-requested();
     callback save-clicked();
-    // 点击「配对 / 重新配对」：由 Rust 侧读取 pair-code / device-name / server-url
-    callback pair-clicked();
-    // 倒计时位置变更：临时弹出示意窗预览（保存/取消后关闭）
+    /// 点击状态条按钮：打开配对窗（配对 / 重新配对 / 去配对统一走此入口）
+    callback pair-open-requested();
+    // 倒计时位置变更：临时弹出示意窗预览（纯展示，保存后才真正生效）
     callback position-preview-changed(int);
 
-    Rectangle {
+    frame := Rectangle {
         border-radius: 8px;
         clip: true;
         background: Palette.bg;
@@ -55,7 +64,6 @@ export component SettingsWindow inherits Window {
                 close-requested => { root.close-requested(); }
             }
 
-            // 内容顶部对齐：已配对态内容较矮，多余空白沉底而非被 stretch 分摊到卡片之间
             VerticalLayout {
                 padding: 16px;
                 padding-top: 12px;
@@ -67,163 +75,94 @@ export component SettingsWindow inherits Window {
                     font-size: 18px;
                     font-weight: 600;
                     color: Palette.text-primary;
+                    vertical-stretch: 0;
                 }
                 Text {
                     text: "桌面端自身设置；宵禁与服务器决策在 Web 端管理";
                     font-size: 12px;
                     color: Palette.text-secondary;
+                    vertical-stretch: 0;
                 }
 
-                // ── 配对区 ──
+                // ── 配对状态条 ──
                 Rectangle {
                     background: Palette.surface;
                     border-radius: 8px;
                     border-width: 1px;
-                    border-color: root.paired ? Palette.border : Palette.accent;
+                    border-color: root.pair-invalid
+                        ? Palette.danger
+                        : (root.paired ? Palette.border : Palette.accent);
 
                     VerticalLayout {
                         padding: 12px;
-                        spacing: 8px;
+                        spacing: 6px;
 
                         HorizontalLayout {
-                            spacing: 6px;
+                            spacing: 8px;
+                            height: 24px;
+
+                            // 状态圆点：已连接绿 / 未连接灰 / 失效红
+                            Rectangle {
+                                width: 8px;
+                                height: 24px;
+                                background: transparent;
+
+                                Rectangle {
+                                    width: 8px;
+                                    height: 8px;
+                                    y: 8px;
+                                    border-radius: 4px;
+                                    background: root.pair-invalid
+                                        ? Palette.danger
+                                        : (root.connected ? Palette.ok : Palette.text-disabled);
+                                }
+                            }
+
                             Text {
-                                text: "配对";
+                                text: root.pair-invalid
+                                    ? "配对已失效"
+                                    : (root.paired
+                                        ? (root.connected ? "已连接" : "未连接")
+                                        : "未配对");
                                 font-size: 13px;
                                 font-weight: 600;
-                                color: root.paired ? Palette.text-primary : Palette.accent;
-                            }
-                            Text {
-                                text: root.paired ? "已配对" : "未配对";
-                                font-size: 12px;
-                                color: root.paired ? Palette.ok : Palette.accent;
+                                color: root.pair-invalid
+                                    ? Palette.danger
+                                    : Palette.text-primary;
                                 vertical-alignment: center;
+                                vertical-stretch: 0;
+                            }
+
+                            if root.device-name != "": Text {
+                                text: "· " + root.device-name;
+                                font-size: 13px;
+                                color: Palette.text-secondary;
+                                vertical-alignment: center;
+                                vertical-stretch: 0;
+                                overflow: elide;
+                            }
+
+                            Rectangle { horizontal-stretch: 1; }
+
+                            AnchorButton {
+                                label: root.pair-action-label;
+                                primary: !root.paired;
+                                min-btn-width: 72px;
+                                clicked => { root.pair-open-requested(); }
                             }
                         }
 
-                        if root.paired: Text {
-                            text: root.paired-info;
-                            font-size: 12px;
-                            color: Palette.text-secondary;
-                            wrap: word-wrap;
-                        }
-
-                        if root.paired && root.key-fingerprint != "": Text {
-                            text: "数据密钥指纹 " + root.key-fingerprint;
+                        if root.connection-detail != "": Text {
+                            text: root.connection-detail;
                             font-size: 11px;
                             color: Palette.text-disabled;
                             wrap: word-wrap;
-                        }
-
-                        if root.paired: AnchorButton {
-                            label: "重新配对";
-                            primary: false;
-                            clicked => { root.paired = false; }
-                        }
-
-                        if !root.paired: Text {
-                            text: "输入 Web 端设置页生成的 8 位配对码";
-                            font-size: 11px;
-                            color: Palette.text-disabled;
-                        }
-
-                        // 服务器地址移入配对卡：配对与连接同源，未配对时必填
-                        if !root.paired: Text {
-                            text: "服务器地址";
-                            font-size: 12px;
-                            color: Palette.text-primary;
-                        }
-
-                        if !root.paired: Rectangle {
-                            height: 32px;
-                            border-radius: 6px;
-                            background: Palette.surface;
-                            border-width: 1px;
-                            border-color: url-input.has-focus ? Palette.accent : Palette.border;
-
-                            url-input := TextInput {
-                                x: 10px;
-                                width: parent.width - 20px;
-                                height: parent.height;
-                                vertical-alignment: center;
-                                font-size: 13px;
-                                single-line: true;
-                                color: Palette.text-primary;
-                                selection-background-color: Palette.accent-muted;
-                                selection-foreground-color: Palette.text-primary;
-                                text <=> root.server-url;
-                            }
-                        }
-
-                        if !root.paired: Text {
-                            text: "配对码";
-                            font-size: 12px;
-                            color: Palette.text-primary;
-                        }
-
-                        if !root.paired: Rectangle {
-                            height: 32px;
-                            border-radius: 6px;
-                            background: Palette.surface;
-                            border-width: 1px;
-                            border-color: code-input.has-focus ? Palette.accent : Palette.border;
-
-                            code-input := TextInput {
-                                x: 10px;
-                                width: parent.width - 20px;
-                                height: parent.height;
-                                vertical-alignment: center;
-                                font-size: 13px;
-                                single-line: true;
-                                color: Palette.text-primary;
-                                selection-background-color: Palette.accent-muted;
-                                selection-foreground-color: Palette.text-primary;
-                                text <=> root.pair-code;
-                            }
-                        }
-
-                        if !root.paired: Text {
-                            text: "设备名";
-                            font-size: 12px;
-                            color: Palette.text-primary;
-                        }
-
-                        if !root.paired: Rectangle {
-                            height: 32px;
-                            border-radius: 6px;
-                            background: Palette.surface;
-                            border-width: 1px;
-                            border-color: name-input.has-focus ? Palette.accent : Palette.border;
-
-                            name-input := TextInput {
-                                x: 10px;
-                                width: parent.width - 20px;
-                                height: parent.height;
-                                vertical-alignment: center;
-                                font-size: 13px;
-                                single-line: true;
-                                color: Palette.text-primary;
-                                selection-background-color: Palette.accent-muted;
-                                selection-foreground-color: Palette.text-primary;
-                                text <=> root.device-name;
-                            }
-                        }
-
-                        if !root.paired: AnchorButton {
-                            label: "配对";
-                            primary: true;
-                            clicked => { root.pair-clicked(); }
-                        }
-
-                        if root.pair-status != "": Text {
-                            text: root.pair-status;
-                            font-size: 12px;
-                            color: root.paired ? Palette.ok : Palette.accent;
-                            wrap: word-wrap;
+                            vertical-stretch: 0;
                         }
                     }
                 }
 
+                // ── 本地设置 ──
                 Rectangle {
                     background: Palette.surface;
                     border-radius: 8px;
@@ -232,7 +171,7 @@ export component SettingsWindow inherits Window {
 
                     VerticalLayout {
                         padding: 12px;
-                        spacing: 10px;
+                        spacing: 8px;
 
                         AnchorCheck {
                             label: "开机自启";
@@ -251,6 +190,7 @@ export component SettingsWindow inherits Window {
                             text: "倒计时位置";
                             font-size: 13px;
                             color: Palette.text-primary;
+                            vertical-stretch: 0;
                         }
 
                         HorizontalLayout {
@@ -282,10 +222,11 @@ export component SettingsWindow inherits Window {
                         }
 
                         Text {
-                            text: "追踪开关变更约 30s 内生效；服务器地址变更立即重连。数据密钥由配对自动下发";
+                            text: "追踪开关变更约 30s 内生效；服务器地址与数据密钥由配对管理";
                             font-size: 11px;
                             color: Palette.text-disabled;
                             wrap: word-wrap;
+                            vertical-stretch: 0;
                         }
                     }
                 }

@@ -1,26 +1,44 @@
 import { Palette } from "../theme.slint";
 
-// 主按钮（accent）/ 次按钮（描边）
+// 主按钮（accent）/ 次按钮（描边）/ 危险按钮（danger 描边）
+// enabled=false 时整体灰化且不响应点击（配对提交中防重复请求）
 export component AnchorButton inherits Rectangle {
     in property <string> label: "";
     in property <bool> primary: false;
+    /// 危险操作（解除配对等）：描边与文字用 danger 色
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    /// 0 = 用默认宽度；内容自适应的场景由调用方显式指定
+    in property <length> min-btn-width: 72px;
     callback clicked();
 
-    width: 72px;
+    width: max(self.min-btn-width, text.preferred-width + 24px);
     height: 30px;
     border-radius: 6px;
-    background: root.primary ? (ta.has-hover ? #a8531f : Palette.accent) : (ta.has-hover ? Palette.surface-raised : Palette.surface);
+    background: !root.enabled
+        ? Palette.surface-raised
+        : root.primary
+            ? (ta.has-hover ? #a8531f : Palette.accent)
+            : (ta.has-hover ? Palette.surface-raised : Palette.surface);
     border-width: root.primary ? 0px : 1px;
-    border-color: Palette.border;
+    border-color: !root.enabled ? Palette.border : (root.danger ? Palette.danger : Palette.border);
 
     ta := TouchArea {
-        clicked => { root.clicked(); }
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
     }
 
-    Text {
+    text := Text {
         text: root.label;
         font-size: 13px;
-        color: root.primary ? #ffffff : Palette.text-secondary;
+        color: !root.enabled
+            ? Palette.text-disabled
+            : root.primary
+                ? #ffffff
+                : (root.danger ? Palette.danger : Palette.text-secondary);
         horizontal-alignment: center;
         vertical-alignment: center;
     }

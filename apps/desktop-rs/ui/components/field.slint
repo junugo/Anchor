@@ -1,0 +1,50 @@
+import { Palette } from "../theme.slint";
+
+// 共享单行输入框：TextInput + 空态占位提示。
+// 边框/背景/焦点色由调用方外层 Rectangle 负责（宵禁/ 弹窗为暗色，设置窗为亮色，视觉不同）。
+//
+// 关键：text 与内部 TextInput 直接双向别名（同 Slint 官方 LineEdit 的 `text <=> text-input.text`），
+// 这样 Rust 侧 set_text() 能真正推进输入框，用户编辑也能回流，且中文 IME 组合输入不受回调写回干扰。
+export component AnchorField inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder: "";
+    in property <length> font-size: 13px;
+    in property <color> text-color: Palette.text-primary;
+    in property <color> placeholder-color: Palette.text-disabled;
+    in property <bool> enabled: true;
+    // 焦点态透传给调用方，用于外层边框高亮
+    out property <bool> has-focus: input.has-focus;
+    callback edited();
+
+    // 点框即聚焦（官方 LineEdit 同款）
+    forward-focus: input;
+
+    // 占位提示必须画在输入框之前（同官方 LineEdit 的元素顺序），否则会盖住光标与选区
+    placeholder-text := Text {
+        x: 0;
+        width: parent.width;
+        height: parent.height;
+        vertical-alignment: center;
+        font-size: root.font-size;
+        color: root.placeholder-color;
+        // 文本为空且无拼音预编辑内容时显示（同官方 LineEdit 语义：
+        // 聚焦后清空也能看到提示，而拼音组合中不会与占位重叠）
+        text: (input.text == "" && input.preedit-text == "") ? root.placeholder : "";
+        // 不拦截点击，点击穿透到输入框
+        accessible-role: none;
+    }
+
+    input := TextInput {
+        x: 0;
+        width: parent.width;
+        height: parent.height;
+        vertical-alignment: center;
+        single-line: true;
+        font-size: root.font-size;
+        color: root.text-color;
+        enabled: root.enabled;
+        selection-background-color: Palette.accent-muted;
+        selection-foreground-color: root.text-color;
+        edited => { root.edited(); }
+    }
+}

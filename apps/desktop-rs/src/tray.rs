@@ -78,6 +78,11 @@ pub struct Tray {
     icon: windows::Win32::UI::WindowsAndMessaging::HICON,
     phase: SunsetPhase,
     user_state: Option<String>,
+    /// 是否与服务器保持有效连接（WS 已认证）。false 时图标整体灰化、不画状态点
+    online: bool,
+    /// 配置类故障（未配对 / 配对失效 / 密钥错误）：灰底右上角画红色感叹号。
+    /// 与「断网」区分——断网用户无需操作，画红标会误导他去翻设置
+    config_fault: bool,
 }
 
 /// 在主线程初始化托盘。
@@ -113,7 +118,9 @@ pub fn init(shared: Arc<RwLock<SharedState>>) -> windows::core::Result<Tray> {
             None,
         )?;
 
-        let icon = gen_hicon(phase_color(SunsetPhase::Off), None);
+        // 初始态未连接：图标直接以灰化态创建，与 online=false 的字段保持一致。
+        // 否则 set_status(false, false) 会因「无变化」跳过重绘，留下彩色图标与状态不符
+        let icon = gen_hicon(phase_color(SunsetPhase::Off), None, true, false);
         add_icon(hwnd, icon, "Anchor")?;
         TRAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         log::info!("托盘已创建");
@@ -123,6 +130,8 @@ pub fn init(shared: Arc<RwLock<SharedState>>) -> windows::core::Result<Tray> {
             icon,
             phase: SunsetPhase::Off,
             user_state: None,
+            online: false,
+            config_fault: false,
         })
     }
 }
@@ -147,10 +156,30 @@ impl Tray {
         self.refresh_icon();
     }
 
-    /// 按当前相位 + 状态重绘图标
+    /// 连接/配置故障态变化时更新图标（决定灰化与红色感叹号）
+    pub fn set_status(&mut self, online: bool, config_fault: bool) {
+        if online == self.online && config_fault == self.config_fault {
+            return;
+        }
+        self.online = online;
+        self.config_fault = config_fault;
+        self.refresh_icon();
+    }
+
+    /// 按当前相位 + 状态 + 连接态重绘图标
     fn refresh_icon(&mut self) {
         unsafe {
-            let new_icon = gen_hicon(phase_color(self.phase), state_color(self.user_state.as_deref()));
+            let new_icon = gen_hicon(
+                phase_color(self.phase),
+                // 未连接时服务器不下发状态，状态点无从画起（避免灰底配彩点的假信息）
+                if self.online {
+                    state_color(self.user_state.as_deref())
+                } else {
+                    None
+                },
+                !self.online,
+                self.config_fault,
+            );
             let mut nid = base_nid(self.hwnd);
             nid.uFlags = NIF_ICON;
             nid.hIcon = new_icon;
@@ -420,10 +449,59 @@ fn state_color(state: Option<&str>) -> Option<[u8; 3]> {
 /// 统一 Anchor 图标的 32x32 RGBA 底图（scripts/rasterize-icon.mjs 生成）
 static BASE_ICON: &[u8] = include_bytes!("../assets/tray-icon.rgba");
 
+/// 灰化底图：未连接时读作「未配对 / 未连接」的禁用态。
+///
+/// 底图是不透明的纯黑轮廓（rgb 0,0,0），**去饱和对黑色无效**（黑色饱和度恒为 0，
+/// 去饱和后仍是黑），所以必须显式替换成中性灰并降低不透明度：
+/// - 浅色任务栏：淡灰轮廓，明显弱于正常态的黑色
+/// - 深色任务栏：中灰轮廓，仍可辨识
+///
+/// 这是「灰化无效果」的回归修复点——视觉信号必须真的能被眼睛分辨出来。
+fn desaturate(rgba: &mut [u8]) {
+    const GRAY: u8 = 0x8c; // 中灰，与纯黑有明显亮度差
+    const ALPHA_NUM: u32 = 3; // 不透明度 × 3/4：进一步弱化为禁用感
+    const ALPHA_DEN: u32 = 4;
+    for px in rgba.chunks_exact_mut(4) {
+        if px[3] > 0 {
+            px[0] = GRAY;
+            px[1] = GRAY;
+            px[2] = GRAY;
+            px[3] = ((px[3] as u32 * ALPHA_NUM) / ALPHA_DEN) as u8;
+        }
+    }
+}
+
 /// 底图 + 左下角相位色点（Off 阶段无点）+ 右上角状态色点（transitioning/未知无点）
-fn gen_hicon(accent: Option<[u8; 3]>, state: Option<[u8; 3]>) -> windows::Win32::UI::WindowsAndMessaging::HICON {
-    const SIZE: usize = 32;
+///
+/// - `gray`：未与服务器建立有效连接时整体灰化——图标只反映真实连接状态
+/// - `alert`：配置类故障（未配对 / 配对失效 / 密钥错误）时右上角改画红色感叹号，
+///   提示「需要用户动手」。断网不算故障（用户无需操作），只灰不标红
+fn gen_hicon(
+    accent: Option<[u8; 3]>,
+    state: Option<[u8; 3]>,
+    gray: bool,
+    alert: bool,
+) -> windows::Win32::UI::WindowsAndMessaging::HICON {
+    let rgba = gen_icon_rgba(accent, state, gray, alert);
+    unsafe { rgba_to_hicon(&rgba, ICON_SIZE as u32) }
+}
+
+/// 图标边长（像素）
+const ICON_SIZE: usize = 32;
+
+/// 生成图标 RGBA 像素（与 Win32 解耦，便于单测验证灰化/感叹号等视觉分支）
+fn gen_icon_rgba(
+    accent: Option<[u8; 3]>,
+    state: Option<[u8; 3]>,
+    gray: bool,
+    alert: bool,
+) -> Vec<u8> {
+    const SIZE: usize = ICON_SIZE;
     let mut rgba = BASE_ICON.to_vec();
+
+    if gray {
+        desaturate(&mut rgba);
+    }
 
     // 绘制圆点：圆心 + 半径
     let mut paint = |center: (f32, f32), color: [u8; 3]| {
@@ -444,13 +522,35 @@ fn gen_hicon(accent: Option<[u8; 3]>, state: Option<[u8; 3]>) -> windows::Win32:
     };
 
     if let Some(accent) = accent {
-        paint((8.0, 24.0), accent); // 左下：相位点
+        paint((8.0, 24.0), accent); // 左下：相位点（断线兜底升级的宵禁仍需可见）
     }
-    if let Some(state) = state {
+    if alert {
+        // 右上角红色感叹号：竖条 + 圆点（约 8x12 逻辑像素）
+        let red = [0xcfu8, 0x22, 0x2e];
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                let in_bar = (px - 24.0).abs() <= 2.0 && (6.0..=15.0).contains(&py);
+                let in_dot = {
+                    let dx = px - 24.0;
+                    let dy = py - 19.5;
+                    dx * dx + dy * dy <= 4.0
+                };
+                if in_bar || in_dot {
+                    let i = (y * SIZE + x) * 4;
+                    rgba[i] = red[0];
+                    rgba[i + 1] = red[1];
+                    rgba[i + 2] = red[2];
+                    rgba[i + 3] = 0xff;
+                }
+            }
+        }
+    } else if let Some(state) = state {
         paint((24.0, 8.0), state); // 右上：状态点
     }
 
-    unsafe { rgba_to_hicon(&rgba, SIZE as u32) }
+    rgba
 }
 
 /// RGBA 像素 → HICON（BGRA 预乘 + DIB + CreateIconIndirect）
@@ -498,4 +598,72 @@ unsafe fn rgba_to_hicon(rgba: &[u8], size: u32) -> windows::Win32::UI::WindowsAn
     let _ = DeleteObject(mask.into());
     ReleaseDC(None, hdc);
     hicon
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 底图是不透明纯黑轮廓：去饱和对黑色无效，必须显式改成中性灰并降低不透明度，
+    /// 否则未连接态与正常态在视觉上完全一样（回归：此前用 luma 去饱和导致「灰化无效果」）
+    #[test]
+    fn desaturate_turns_black_outline_into_faint_gray() {
+        let mut px = BASE_ICON.to_vec();
+        // 前置断言：底图确实是纯黑（若底图改了，本测试需重新评估灰化策略）
+        let opaque: Vec<_> = px.chunks_exact(4).filter(|p| p[3] > 32).collect();
+        assert!(!opaque.is_empty(), "底图应含不透明像素");
+        assert!(
+            opaque.iter().all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0),
+            "底图应为纯黑轮廓（灰化策略依赖此前提）"
+        );
+
+        desaturate(&mut px);
+
+        // 只校验原本可见的像素（底图透明区同样是 rgb(0,0,0)，不参与视觉）
+        for (i, p) in px.chunks_exact(4).enumerate() {
+            if BASE_ICON[i * 4 + 3] == 0 {
+                continue;
+            }
+            assert!(p[0] == p[1] && p[1] == p[2], "灰化后必须是中性色");
+            assert_eq!(p[0], 0x8c, "灰化后应替换为中灰而非保留纯黑");
+        }
+        // 原本不透明的像素，灰化后 alpha 必须下降（读作禁用态）
+        let max_alpha_before = BASE_ICON.chunks_exact(4).map(|p| p[3]).max().unwrap();
+        let max_alpha_after = px.chunks_exact(4).map(|p| p[3]).max().unwrap();
+        assert!(
+            max_alpha_after < max_alpha_before,
+            "灰化必须降低不透明度：before={max_alpha_before} after={max_alpha_after}"
+        );
+    }
+
+    /// 未连接时不画状态色点（服务器不下发状态，画点即假信息）；
+    /// 配置故障时右上角画红感叹号。这里用像素统计验证两个分支互斥且各有效果。
+    #[test]
+    fn gray_and_alert_are_independent_visual_signals() {
+        let gray_only = gen_icon_rgba(None, Some([0x22, 0x86, 0x3a]), true, false);
+        let alert_only = gen_icon_rgba(None, None, true, true);
+
+        // gray_only：底图灰化 + 无状态点（调用方在未连接时传 state=None，
+        // 这里显式传 state 验证灰化后仍会画点——由 refresh_icon 保证不传）
+        let red = |px: &[u8]| px[0] == 0xcf && px[1] == 0x22 && px[2] == 0x2e;
+        assert!(
+            alert_only.chunks_exact(4).any(|p| red(p)),
+            "alert 分支应在右上角画红色感叹号"
+        );
+        assert!(
+            !gray_only.chunks_exact(4).any(|p| red(p)),
+            "非 alert 分支不应出现红色"
+        );
+    }
+
+    /// 灰化后仍保留左下相位点（断线兜底升级的宵禁需要可见）
+    #[test]
+    fn gray_keeps_phase_dot() {
+        let phase = [0xc0u8, 0x62, 0x2a];
+        let px = gen_icon_rgba(Some(phase), None, true, false);
+        // 相位点圆心 (8, 24)，半径 5
+        let i = ((24 * 32) + 8) * 4;
+        assert_eq!(&px[i..i + 3], &phase, "灰化后相位点颜色应保持不变");
+        assert_eq!(px[i + 3], 0xff, "相位点应完全不透明");
+    }
 }

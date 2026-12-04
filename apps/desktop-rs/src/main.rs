@@ -90,6 +90,12 @@ fn main() {
     ));
     wm.wire_self();
 
+    // 首次启动（从未配对）自动打开配对窗：未配对 = 不上报数据 = 产品核心价值为零，
+    // onboarding 的第一步不该藏在托盘菜单里。仅「从未配对」触发；配对失效走设置窗红条引导
+    if !config::load().is_paired() {
+        wm.open_pair();
+    }
+
     // 托盘命令直派（wnd_proc 跑在主线程；左右键菜单在 tray 内部弹出）
     let shared_for_tray = Arc::clone(&shared);
     tray::set_command_handler(Rc::new(move |cmd| match cmd {

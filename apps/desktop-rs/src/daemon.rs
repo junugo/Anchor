@@ -51,16 +51,29 @@ pub enum GuiCmd {
     IntentInput {
         prompt_id: String,
     },
-    /// 保存桌面端设置（可能触发 WS 重连 / 追踪开关）
-    SaveSettings(Box<config::Config>),
+    /// 保存桌面端本地设置：仅 4 个本地开关。服务器地址/令牌/设备名由配对流程独占写入，
+    /// 只携带本窗真正管理的字段，从结构上杜绝「新地址 + 旧 token」的半新半旧配置。
+    SavePrefs {
+        autostart: bool,
+        tracking_enabled: bool,
+        notifications_enabled: bool,
+        pill_position: config::PillPosition,
+    },
     /// 发起配对：POST /api/pair 兑换配对码，成功后写配置并重连 WS
     PairRequest {
         server_url: String,
         code: String,
         device_name: String,
     },
+    /// 配对窗关闭：按 token 状态分叉保存草稿（从未配对/已失效 → 存地址+设备名；
+    /// 已配对且有效 → 丢弃地址，只存设备名）。见下方处理分支注释。
+    PairDraftClose {
+        server_url: String,
+        device_name: String,
+    },
+    /// 解除当前配对：清 token/data_key/paired_at（保留地址与设备名），停 WS
+    UnpairRequest,
 }
-
 pub async fn run(shared: Arc<RwLock<SharedState>>, mut gui_cmd_rx: mpsc::Receiver<GuiCmd>) {
     let mut cfg = config::load();
     apply_autostart(&cfg);
@@ -208,48 +221,90 @@ pub async fn run(shared: Arc<RwLock<SharedState>>, mut gui_cmd_rx: mpsc::Receive
                         write_shared(&shared, |s| s.intent_input_sent = true);
                         send_or_queue(connected, &config_error, &to_ws_tx, queue.as_ref(), intent_input_message(&prompt_id), false, cfg.crypto_key()).await;
                     }
-                    Some(GuiCmd::SaveSettings(new_cfg)) => {
-                        let new_cfg = *new_cfg;
-                        let url_changed = new_cfg.server_url.trim_end_matches('/')
-                            != cfg.server_url.trim_end_matches('/');
-                        let token_changed = new_cfg.token != cfg.token;
+                    Some(GuiCmd::SavePrefs { autostart, tracking_enabled, notifications_enabled, pill_position }) => {
+                        // 只覆盖本窗管理的 4 个字段；server_url/token/device_name/paired_at
+                        // 一律从当前配置读，配对流程是它们唯一写入口（防半新半旧配置）
+                        let prev_tracking = cfg.tracking_enabled;
+                        cfg.autostart = autostart;
+                        cfg.tracking_enabled = tracking_enabled;
+                        cfg.notifications_enabled = notifications_enabled;
+                        cfg.pill_position = pill_position;
 
-                        if let Err(e) = config::save(&new_cfg) {
+                        if let Err(e) = config::save(&cfg) {
                             log::error!("保存配置失败: {e}");
                         }
-                        if let Err(e) = crate::autostart::set_autostart(new_cfg.autostart) {
+                        if let Err(e) = crate::autostart::set_autostart(cfg.autostart) {
                             log::warn!("应用自启设置失败: {e}");
                         }
 
-                        if new_cfg.tracking_enabled != cfg.tracking_enabled {
-                            if new_cfg.tracking_enabled {
+                        if tracking_enabled != prev_tracking {
+                            if tracking_enabled {
                                 spawn_tracking(&ingest_tx, &tracker, &tracking_active);
                             } else {
                                 tracking_active.store(false, Ordering::Relaxed);
                                 log::info!("窗口追踪已停止");
                             }
                         }
-
-                        cfg = new_cfg;
-                        write_shared(&shared, |s| {
-                            s.paired = cfg.is_paired();
-                        });
-
-                        // server_url/token 变更或未配对恢复 → 重建 WS 任务。
-                        // 注意：pair_invalid 只在 WS 真正重建时才清除——
-                        // 若重连条件不满足（配对仍失效），保留失效标记继续引导用户重新配对，
-                        // 避免「显示已配对但永不连接」的静默死态。
-                        if (url_changed || token_changed || !ws_running) && cfg.is_paired() {
-                            log::info!("连接参数变更，重连 WS: {}", cfg.server_url);
+                        // 本地开关不触碰连接参数，无需重连
+                    }
+                    Some(GuiCmd::PairDraftClose { server_url, device_name }) => {
+                        // 配对窗关闭时的草稿保存（配对码一次性，永不保存）：
+                        // - 从未配对 / 已失效：旧 token 不存在或已作废，存地址+设备名无污染风险
+                        // - 已配对且 token 有效：地址一变即与旧 token 不匹配（4401），
+                        //   故丢弃地址编辑，只存设备名——保证「配错码关窗」无损回滚
+                        let mut url_changed = false;
+                        if !cfg.is_paired() || !ws_running {
+                            url_changed = server_url.trim_end_matches('/')
+                                != cfg.server_url.trim_end_matches('/');
+                            cfg.server_url = server_url;
+                        } else {
+                            log::info!("[pair] 已配对态关闭配对窗：丢弃地址编辑（避免旧 token 与新地址错配）");
+                        }
+                        if !device_name.trim().is_empty() {
+                            cfg.device_name = Some(device_name);
+                        }
+                        if let Err(e) = config::save(&cfg) {
+                            log::error!("[pair] 保存配对草稿失败: {e}");
+                        }
+                        if url_changed && cfg.is_paired() {
+                            log::info!("连接地址变更，重连 WS: {}", cfg.server_url);
                             respawn_ws(&cfg, &mut ws_gen, &ws_ev_tx, &mut to_ws_tx);
                             ws_running = true;
                             shutdown::set_to_ws(to_ws_tx.clone());
                             connected = false;
-                            write_shared(&shared, |s| {
-                                s.connected = false;
-                                s.pair_invalid = false;
-                            });
+                            write_shared(&shared, |s| s.connected = false);
                         }
+                    }
+                    Some(GuiCmd::UnpairRequest) => {
+                        log::info!("[pair] 用户解除配对");
+                        cfg.token = None;
+                        cfg.data_key = None;
+                        cfg.paired_at = None;
+                        if let Err(e) = config::save(&cfg) {
+                            log::error!("[pair] 保存解除配对失败: {e}");
+                        }
+                        // 停 WS：换代并丢弃发送端，旧任务在下一次 select 收尾退出
+                        ws_gen += 1;
+                        let (new_tx, new_rx) = mpsc::channel::<String>(256);
+                        drop(new_rx);
+                        to_ws_tx = new_tx;
+                        shutdown::set_to_ws(to_ws_tx.clone());
+                        ws_running = false;
+                        connected = false;
+                        shutdown::set_connected(false);
+                        write_shared(&shared, |s| {
+                            s.paired = false;
+                            s.pair_invalid = false;
+                            s.connected = false;
+                            s.user_state = None;
+                            s.sunset_phase = crate::shared::SunsetPhase::Off;
+                            s.pair_status = Some(crate::shared::PairStatus {
+                                ok: true,
+                                message: "已解除配对".to_owned(),
+                                server_version: None,
+                                unpaired: true,
+                            });
+                        });
                     }
                     Some(GuiCmd::PairRequest { server_url, code, device_name }) => {
                         log::info!("[pair] 发起配对: {server_url} (设备: {device_name})");
@@ -278,6 +333,7 @@ pub async fn run(shared: Arc<RwLock<SharedState>>, mut gui_cmd_rx: mpsc::Receive
                                         ok: true,
                                         message: "配对成功".to_owned(),
                                         server_version: Some(resp.server_version.clone()),
+                                        unpaired: false,
                                     });
                                 });
                                 // 以新 token 重连 WS
@@ -294,6 +350,7 @@ pub async fn run(shared: Arc<RwLock<SharedState>>, mut gui_cmd_rx: mpsc::Receive
                                         ok: false,
                                         message: e.to_string(),
                                         server_version: None,
+                                        unpaired: false,
                                     });
                                 });
                             }
@@ -304,6 +361,7 @@ pub async fn run(shared: Arc<RwLock<SharedState>>, mut gui_cmd_rx: mpsc::Receive
                                         ok: false,
                                         message: format!("配对任务异常：{e}"),
                                         server_version: None,
+                                        unpaired: false,
                                     });
                                 });
                             }

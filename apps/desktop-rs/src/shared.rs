@@ -117,6 +117,8 @@ pub struct PairStatus {
     pub ok: bool,
     pub message: String,
     pub server_version: Option<String>,
+    /// 是否为「解除配对」的结果（ok=true 但语义是断开，不当作配对成功处理）
+    pub unpaired: bool,
 }
 
 impl SharedState {

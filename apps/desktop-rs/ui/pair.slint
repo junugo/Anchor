@@ -1,0 +1,196 @@
+import { Palette } from "theme.slint";
+import { TitleBar } from "components/title-bar.slint";
+import { AnchorButton } from "components/button.slint";
+import { AnchorField } from "components/field.slint";
+
+// 配对窗：从设置窗「配对 / 重新配对」或首启自动打开。
+// 草稿语义——成功才写配置；关闭时按 token 状态分叉保存（见 wm.rs::close_pair）。
+export component PairWindow inherits Window {
+    title: "Anchor 配对";
+    icon: @image-url("../assets/icon.png");
+    no-frame: true;
+    always-on-top: true;
+    width: 400px;
+    // 高度贴合内容（错误反馈行仅在出现时占位，不留常驻空行）。
+    // Slint 的 height 只在创建时求值，故 Rust 侧每次内容变化后按 content-height 重设窗口尺寸
+    height: content-height;
+    background: transparent;
+    /// 内容实际所需高度（Rust 侧据此精确设置窗口尺寸，避免固定高度留白或裁切）
+    out property <length> content-height: frame.preferred-height;
+
+    in-out property <string> server-url: "";
+    in-out property <string> pair-code: "";
+    in-out property <string> device-name: "";
+    /// 是否已配对：决定是否显示「解除当前配对」与提示文案
+    in property <bool> paired: false;
+    /// 配对请求在途：禁用按钮 + 输入框，防重复提交消耗配对码
+    in-out property <bool> submitting: false;
+    /// 操作反馈（成功/失败文案）
+    in property <string> status-text: "";
+    /// 反馈文案是否为成功态（决定文案颜色）
+    in property <bool> status-ok: false;
+    /// 解除配对二次确认态：首次点击进入，3s 未再点击自动复原
+    in-out property <bool> unpair-confirm: false;
+
+    callback drag-to(length, length);
+    callback close-requested();
+    callback pair-clicked();
+    callback unpair-requested();
+
+    Timer {
+        interval: 3s;
+        running: root.unpair-confirm;
+        triggered => { root.unpair-confirm = false; }
+    }
+
+    frame := Rectangle {
+        border-radius: 8px;
+        clip: true;
+        background: Palette.bg;
+        border-width: 1px;
+        border-color: Palette.border;
+
+        VerticalLayout {
+            padding: 0px;
+            spacing: 0px;
+
+            TitleBar {
+                title: "配对";
+                drag-to(dx, dy) => { root.drag-to(dx, dy); }
+                close-requested => { root.close-requested(); }
+            }
+
+            VerticalLayout {
+                padding: 16px;
+                padding-top: 12px;
+                spacing: 8px;
+                alignment: start;
+
+                Text {
+                    text: root.paired ? "重新配对" : "配对设备";
+                    font-size: 18px;
+                    font-weight: 600;
+                    color: Palette.text-primary;
+                    vertical-stretch: 0;
+                }
+                Text {
+                    text: root.paired
+                        ? "输入新的配对码将替换当前配对；直接关闭则保留原配对不变。"
+                        : "在 Web 端「设置 → 设备」生成配对码，填入下方完成配对。";
+                    font-size: 11px;
+                    color: Palette.text-secondary;
+                    wrap: word-wrap;
+                    vertical-stretch: 0;
+                }
+
+                // ── 服务器地址 ──
+                Text {
+                    text: "服务器地址";
+                    font-size: 12px;
+                    color: Palette.text-primary;
+                    vertical-stretch: 0;
+                }
+                Rectangle {
+                    height: 32px;
+                    border-radius: 6px;
+                    background: Palette.surface;
+                    border-width: 1px;
+                    border-color: url-input.has-focus ? Palette.accent : Palette.border;
+
+                    url-input := AnchorField {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        enabled: !root.submitting;
+                        text <=> root.server-url;
+                    }
+                }
+
+                // ── 配对码 ──
+                Text {
+                    text: "配对码";
+                    font-size: 12px;
+                    color: Palette.text-primary;
+                    vertical-stretch: 0;
+                }
+                Rectangle {
+                    height: 32px;
+                    border-radius: 6px;
+                    background: Palette.surface;
+                    border-width: 1px;
+                    border-color: code-input.has-focus ? Palette.accent : Palette.border;
+
+                    code-input := AnchorField {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        enabled: !root.submitting;
+                        text <=> root.pair-code;
+                        placeholder: "8 位配对码";
+                    }
+                }
+
+                // ── 设备名 ──
+                Text {
+                    text: "设备名";
+                    font-size: 12px;
+                    color: Palette.text-primary;
+                    vertical-stretch: 0;
+                }
+                Rectangle {
+                    height: 32px;
+                    border-radius: 6px;
+                    background: Palette.surface;
+                    border-width: 1px;
+                    border-color: name-input.has-focus ? Palette.accent : Palette.border;
+
+                    name-input := AnchorField {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        enabled: !root.submitting;
+                        text <=> root.device-name;
+                    }
+                }
+
+                // 反馈文案：仅有内容时占位（窗口高度跟随内容，无需预留空行）
+                if root.status-text != "": Text {
+                    text: root.status-text;
+                    font-size: 12px;
+                    color: root.status-ok ? Palette.ok : Palette.danger;
+                    wrap: word-wrap;
+                    vertical-stretch: 0;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    height: 30px;
+
+                    if root.paired: AnchorButton {
+                        label: root.unpair-confirm ? "确认解除" : "解除当前配对";
+                        danger: true;
+                        enabled: !root.submitting;
+                        clicked => {
+                            if (root.unpair-confirm) {
+                                root.unpair-confirm = false;
+                                root.unpair-requested();
+                            } else {
+                                root.unpair-confirm = true;
+                            }
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    AnchorButton {
+                        label: root.submitting ? "配对中…" : "配对";
+                        primary: true;
+                        enabled: !root.submitting;
+                        min-btn-width: 80px;
+                        clicked => { root.pair-clicked(); }
+                    }
+                }
+            }
+        }
+    }
+}
