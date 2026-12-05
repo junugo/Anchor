@@ -53,7 +53,9 @@ Anchor 是**生活节律重建系统**：多端行为感知 → 服务器统一�
 
 **数据密钥的变化**：v2 起不再手动分发 `ANCHOR_DATA_KEY`。未配置时服务器启动自动生成随机密钥（启动日志 `[ws] 数据密钥指纹: <8位>`），配对成功时自动下发到客户端，无需任何手工填写。旧客户端靠手填密钥的连接方式已被认证 token 取代。
 
-**v2 新增客户端自助更新**：服务器侧 `bash scripts/update.sh`，或 dashboard 顶部横幅一键更新；桌面端托盘菜单自更新；手机端设置页检查新版本；Chrome / VS Code 端出新版本时给出提示。
+**v2 新增客户端自助更新**：dashboard 顶部横幅一键更新服务器（进度实时显示，失败可重试），也可 `bash scripts/update.sh`，或用 `bash scripts/install-update-cron.sh` 装定时任务兜底；桌面端托盘菜单自更新；手机端设置页检查新版本；Chrome / VS Code 端出新版本时给出提示。
+
+**服务器怎么自己更新**：服务器不是发布产物，而是按 tag 在机器上拉源码重建——`scripts/update.sh` 解析 GitHub 最新 release tag → 就地检出 → 安装依赖 → （生产模式才）构建 `apps/web` → 重启 pm2。更新脚本能就地接管没有 `.git` 的旧部署（保留 `.env` 等未跟踪文件），没有 pnpm 时自动用 npx 拉起 `packageManager` 指定版本；服务若以开发模式运行（未设 `NODE_ENV=production`，Next 按需编译）则跳过 `next build`。详见 [USER_GUIDE 更新章节](docs/USER_GUIDE.md#-更新)。
 
 ## ✨ 功能一览
 

@@ -161,11 +161,35 @@ v2.0.0 起，每个客户端连接服务器都要「配对」——相当于给�
 
 | 端 | 怎么更新 |
 |----|----------|
-| 🖥️ 服务器 | 在服务器上运行 `bash scripts/update.sh`；或打开 dashboard，顶部出现更新横幅时点「更新」 |
+| 🖥️ 服务器 | 自动：dashboard 顶部出现更新横幅时点「更新」（进度实时显示，完成后页面自动刷新）；也可在服务器上 `bash scripts/update.sh` |
 | 💻 桌面端 | 系统托盘图标右键 → 检查更新，有新版本按提示一键更新 |
 | 📱 手机 | 设置页 → 检查更新，按提示下载安装 |
 | 🌐 Chrome | 出新版本时扩展会提示，按提示重新加载 |
 | 📝 VS Code | 出新版本时扩展会提示，按提示重新安装 VSIX |
+
+### 服务器自动更新
+
+三条路径任选，彼此不会打架（脚本内置文件锁，同一时间只有一个更新进程）：
+
+```bash
+# 1) 页面点「更新」——最省事，进度在横幅里实时显示
+# 2) 手动执行
+bash scripts/update.sh
+bash scripts/update.sh --check    # 只看有没有新版，不改动任何文件
+bash scripts/update.sh --force    # 强制重建当前版本（修复上一次中断的构建）
+# 3) 装定时任务兜底（每 6 小时检查一次；也可 --hourly / --daily / --remove）
+bash scripts/install-update-cron.sh
+```
+
+更新做的事：解析 GitHub 最新 tag → 就地 `git checkout` → 安装依赖 → 需要时构建 `apps/web` → `pm2 restart anchor`。已经是最新版本时直接退出，几乎没有开销。
+
+> **构建取决于运行模式**：只在服务以生产模式运行时（`NODE_ENV=production`）才执行 `next build`。若服务是 `pm2` 直接用 `tsx server.ts` 拉起、未设 `NODE_ENV`，Next 会按需编译，脚本就跳过构建——省几分钟也少一处失败点。脚本会读运行进程的真实 `NODE_ENV`（`/proc/<pid>/environ`）来判断，也可用 `ENV_FILE=apps/web/.env` 显式指定。
+
+> **首次在旧部署上运行**：如果你的服务器目录是早期上传部署的（没有 `.git`），脚本会就地 `git init` 接管，不会删除 `.env`、`node_modules`、`.next` 等未跟踪文件。机器上没有 pnpm 时会自动用 `npx` 拉起 `packageManager` 指定的版本。
+
+> **网络受限的服务器**：部分 VPS 到 github.com 的 HTTP/2 连接会被中途掐断（`GnuTLS recv error -110`），表现为 `git ls-remote` 能通但 `git fetch` 失败。脚本已固定用 `HTTP/1.1` 并自动重试三次；若仍失败，请为 git 配置 HTTPS 代理后重跑。
+
+更新状态与日志写在仓库根目录：`.anchor-update-status.json`（横幅读取）、`.anchor-update.log`（完整输出）。更新失败时横幅会变红并给出重试按钮，详细原因看日志。
 
 更新前建议先备份服务器数据库（复制 `anchor.db` 文件前先执行 `sqlite3 anchor.db 'PRAGMA wal_checkpoint(TRUNCATE);'`）。
 

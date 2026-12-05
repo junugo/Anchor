@@ -970,3 +970,7 @@ input[type="range"] { accent-color: var(--accent); width: 100%; }
   padding: 6px var(--space-2);
 }
 .auth-card .auth-actions { display: flex; justify-content: flex-end; margin-top: var(--space-1); }
+
+/* 加载指示旋转（更新横幅进度图标复用） */
+@keyframes anchor-spin { to { transform: rotate(360deg); } }
+.spin { animation: anchor-spin 1s linear infinite; }
