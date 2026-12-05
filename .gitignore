@@ -92,5 +92,9 @@ docs/PROJECT_CHARTER.md
 docs/api.md
 docs/superpowers/
 
-# 更新构建成功标记（本地哨兵文件，防误提交）
+# 更新脚本运行时产物（本地哨兵文件，防误提交）
 .anchor-update-build-ok
+.anchor-update-status.json
+.anchor-update-status.json.tmp
+.anchor-update.log
+.anchor-update.lock
