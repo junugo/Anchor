@@ -119,28 +119,50 @@ pub async fn run(shared: Arc<RwLock<SharedState>>, mut gui_cmd_rx: mpsc::Receive
         spawn_tracking(&ingest_tx, &tracker, &tracking_active);
     }
 
-    // 自动更新检查：启动时一次 + 每 24h（ureq 阻塞调用，放 spawn_blocking）
+    // 自动更新检查：启动时一次，之后按结果退避
+    // - 成功（已是最新 / 有新版）→ 24h
+    // - 失败（网络未就绪、代理未起、DNS 抖动）→ 1h 后重试
+    // 桌面端开机自启，登录瞬间网络往往还没通；失败不能等一天，否则用户当天看不到更新。
     {
         let shared = Arc::clone(&shared);
         tokio::spawn(async move {
             loop {
-                let found = tokio::task::spawn_blocking(crate::update::check_update).await.ok().flatten();
-                if let Some(info) = found {
-                    let version = info.version.clone();
-                    write_shared(&shared, |s| {
-                        // 更新中/失败态不被新结果覆盖（用户路径优先）
-                        if matches!(s.update, crate::shared::UpdateStatus::Idle | crate::shared::UpdateStatus::Available(_)) {
-                            s.update = crate::shared::UpdateStatus::Available(version.clone());
-                            s.update_info = Some(info);
-                            s.pending_notifications.push(crate::shared::PendingNotification {
-                                title: format!("Anchor 发现新版本 v{version}"),
-                                body: "托盘菜单点击「点击更新」自动升级".to_owned(),
-                                silent: false,
-                            });
-                        }
-                    });
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
+                let outcome = match tokio::task::spawn_blocking(crate::update::check_update).await {
+                    Ok(o) => o,
+                    Err(e) => {
+                        log::warn!("[update] 检查任务异常（按失败处理）: {e}");
+                        crate::update::CheckOutcome::Failed
+                    }
+                };
+                let next_delay = match outcome {
+                    crate::update::CheckOutcome::Disabled => {
+                        // 模块被禁用：无需再查，长睡即可（进程重启后仍会重新判断）
+                        return;
+                    }
+                    crate::update::CheckOutcome::Failed => std::time::Duration::from_secs(3600),
+                    crate::update::CheckOutcome::UpToDate => std::time::Duration::from_secs(24 * 3600),
+                    crate::update::CheckOutcome::Available(info) => {
+                        let version = info.version.clone();
+                        write_shared(&shared, |s| {
+                            // 更新中/失败态不被新结果覆盖（用户路径优先）
+                            if matches!(s.update, crate::shared::UpdateStatus::Idle | crate::shared::UpdateStatus::Available(_)) {
+                                let unchanged = matches!(&s.update, crate::shared::UpdateStatus::Available(v) if *v == version);
+                                s.update = crate::shared::UpdateStatus::Available(version.clone());
+                                s.update_info = Some(info);
+                                // 同一版本已提示过就不再重复推送通知（每 24h 仍会刷新状态）
+                                if !unchanged {
+                                    s.pending_notifications.push(crate::shared::PendingNotification {
+                                        title: format!("Anchor 发现新版本 v{version}"),
+                                        body: "托盘菜单点击「点击更新」自动升级".to_owned(),
+                                        silent: false,
+                                    });
+                                }
+                            }
+                        });
+                        std::time::Duration::from_secs(24 * 3600)
+                    }
+                };
+                tokio::time::sleep(next_delay).await;
             }
         });
     }
