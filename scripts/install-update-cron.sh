@@ -60,7 +60,14 @@ fi
 # ── 探测 PATH：cron 环境极简，必须显式带上 node / pm2 所在目录 ────────────────
 NODE_DIR="$(dirname "$(command -v node 2>/dev/null || echo /usr/bin/node)")"
 PM2_DIR="$(dirname "$(command -v pm2 2>/dev/null || echo /usr/bin/pm2)")"
-CRON_PATH="$NODE_DIR:$PM2_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# node 与 pm2 常在同一目录（nvm / 宝塔 / volta），去重避免 PATH 里出现重复项
+CRON_PATH=""
+for d in "$NODE_DIR" "$PM2_DIR" /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+  case ":$CRON_PATH:" in
+    *":$d:"*) ;;  # 已存在，跳过
+    *) CRON_PATH="${CRON_PATH:+$CRON_PATH:}$d" ;;
+  esac
+done
 
 if ! command -v node >/dev/null 2>&1; then
   echo "⚠ 当前 shell 找不到 node；若 node 装在特殊位置，请用 ANCHOR_CRON_PATH 手动指定 PATH。" >&2
