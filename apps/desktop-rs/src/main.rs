@@ -71,6 +71,8 @@ fn main() {
     // 现在旧进程已退出，顺手清理
     update::cleanup_stale_old_exe();
 
+    register_app_restart();
+
     log::info!("Anchor desktop-rs 启动（slint）");
 
     let shared = Arc::new(RwLock::new(SharedState::new()));
@@ -198,6 +200,26 @@ fn acquire_single_instance() -> Option<HANDLE> {
             return None;
         }
         Some(handle)
+    }
+}
+
+/// 向 Restart Manager 登记「可被安装器关闭并重启」。
+///
+/// 安装器（Inno Setup 的 `CloseApplications`）通过 RmShutdown 关闭占用目标文件的进程，
+/// 装完后调 RmRestart 拉起——但**只重启用本函数登记过的进程**。不登记则 Anchor 被关闭后
+/// 不会自己回来，用户得从开始菜单手动打开。
+/// 命令行传 NULL = 不加额外参数（重启时以原路径无参启动）；flags 全 0 = 崩溃/挂起/
+/// 补丁/重启场景都允许重启（Anchor 本身无命令行参数，任何场景重启都是安全的）。
+fn register_app_restart() {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Recovery::{
+        RegisterApplicationRestart, REGISTER_APPLICATION_RESTART_FLAGS,
+    };
+    unsafe {
+        match RegisterApplicationRestart(PCWSTR::null(), REGISTER_APPLICATION_RESTART_FLAGS(0)) {
+            Ok(()) => log::info!("已登记 Restart Manager 自动重启"),
+            Err(e) => log::warn!("登记 Restart Manager 自动重启失败（安装器不会自动拉起）: {e}"),
+        }
     }
 }
 

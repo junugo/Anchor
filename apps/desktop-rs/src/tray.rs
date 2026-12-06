@@ -27,9 +27,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, GetCursorPos, RegisterClassExW, SetForegroundWindow,
-    TrackPopupMenu, CW_USEDEFAULT, HMENU, ICONINFO, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_RBUTTONUP,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    TrackPopupMenu, CW_USEDEFAULT, ENDSESSION_CLOSEAPP, HMENU, ICONINFO, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_ENDSESSION,
+    WM_LBUTTONUP, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
@@ -265,19 +265,60 @@ fn write_wide(dst: &mut [u16], text: &str) {
     dst[n] = 0;
 }
 
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_TRAYICON {
-        let mouse = lparam.0 as u32 & 0xFFFF;
-        // 气球点击：重开睡前意图弹窗（无活跃重开入口时 wm 侧空操作）
-        if mouse == NIN_BALLOONUSERACTION {
-            send_cmd(TrayCommand::ReopenIntent);
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        // 系统关机 / 安装器（Restart Manager RmShutdown）第一轮询问。
+        // 这里只表态、不能退出：任一应用返回 FALSE 都会取消整次关机，
+        // 真正的退出要等 WM_ENDSESSION。
+        WM_QUERYENDSESSION => {
+            let close_app = (lparam.0 as u32) & ENDSESSION_CLOSEAPP != 0;
+            log::info!(
+                "收到 WM_QUERYENDSESSION（lParam={:#x}，安装器更新={close_app}），应答可退出",
+                lparam.0
+            );
+            return LRESULT(1);
+        }
+        // 第二轮确认：wParam != 0 表示关机/更新确定发生，必须自己走完退出流程。
+        // 关键：**不能在本函数里同步退出**。这条消息是 Restart Manager 在
+        // RmShutdown 中通过跨进程 SendMessage 发来的，它正阻塞等本窗口过程返回；
+        // 在过程内 flush/写日志/Shell_NotifyIcon/exit 会把调用方一起拖住，
+        // 超过 30s 宽限后 RmShutdown 返回 ERROR_FAIL_SHUTDOWN(351)，
+        // Setup 就会弹「无法自动关闭所有应用」。此处只起线程、立刻返回。
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                log::info!("收到 WM_ENDSESSION，异步执行退出流程");
+                std::thread::spawn(|| crate::shutdown::request_quit());
+            }
+            // wParam == 0：关机被取消，继续驻留
             return LRESULT(0);
         }
-        // 左右键均弹出菜单（Steam 式：菜单随鼠标位置出现）
-        if mouse == WM_LBUTTONUP || mouse == WM_RBUTTONUP {
-            show_context_menu(hwnd);
+        // Restart Manager 对没有响应 WM_ENDSESSION 的 GUI 应用会补一条 WM_CLOSE
+        // （本窗口是隐藏消息窗，平时不会被关）；同时兼作系统关机的最后兜底。
+        // 同样异步退出，避免卡住发消息的调用方。
+        WM_CLOSE => {
+            log::info!("收到 WM_CLOSE（系统/安装器关闭请求），异步执行退出流程");
+            std::thread::spawn(|| crate::shutdown::request_quit());
+            return LRESULT(0);
         }
-        return LRESULT(0);
+        WM_TRAYICON => {
+            let mouse = lparam.0 as u32 & 0xFFFF;
+            // 气球点击：重开睡前意图弹窗（无活跃重开入口时 wm 侧空操作）
+            if mouse == NIN_BALLOONUSERACTION {
+                send_cmd(TrayCommand::ReopenIntent);
+                return LRESULT(0);
+            }
+            // 左右键均弹出菜单（Steam 式：菜单随鼠标位置出现）
+            if mouse == WM_LBUTTONUP || mouse == WM_RBUTTONUP {
+                show_context_menu(hwnd);
+            }
+            return LRESULT(0);
+        }
+        _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }

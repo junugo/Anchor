@@ -24,7 +24,16 @@ SolidCompression=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
-CloseApplications=yes
+; 关闭运行中的旧版本：优先走 Restart Manager 的优雅握手（Anchor 在托盘消息窗里处理
+; WM_QUERYENDSESSION / WM_ENDSESSION，收到后 flush 最后窗口焦点再退出）；
+; force 是兜底——若某些环境（隐藏窗口、会话隔离）下握手消息没能送达，
+; 超时后强制终止，保证安装不会卡在「Select action」对话框上。
+; Anchor 没有用户未保存的工作，强杀最多丢当前一个窗口焦点段。
+CloseApplications=force
+; 装完把被关掉的应用重新拉起。Restart Manager 只重启调用过
+; RegisterApplicationRestart 的进程——桌面端启动时已登记（见 main.rs），
+; 所以升级后 Anchor 会自动回到托盘，无需用户手动打开。
+RestartApplications=yes
 
 [Files]
 Source: "..\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
