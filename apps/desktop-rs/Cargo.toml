@@ -1,6 +1,6 @@
 [package]
 name = "anchor-desktop"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 description = "Anchor 桌面端（Rust + Slint 守护进程）"
 default-run = "anchor-desktop"
@@ -16,7 +16,7 @@ slint = { version = "1.17", default-features = false, features = [
 ] }
 raw-window-handle = "0.6"
 tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = "0.26"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 futures-util = "0.3"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -37,7 +37,17 @@ windows = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 log = "0.4"
-ureq = { version = "2", default-features = false }
+# 网络层：ureq 必须带 TLS 后端，否则所有 https 请求（自更新检查、图标上报、配对）
+# 都会以 `Unknown Scheme: no TLS backend` 硬失败——且失败是静默的，只留一条 WARN。
+# - tls：启用 rustls（ureq 默认 https 后端）
+# - native-certs：根证书取自系统证书库（Windows 走 schannel 读取），非内置 webpki，
+#   好处是自托管服务器用自签/企业根证书时也能连上
+# - proxy-from-env：读 HTTP_PROXY/HTTPS_PROXY（ureq 不读 Windows 系统代理）
+# rustls 加密 provider 必须由本 crate 显式启用，不能靠 ureq 的 `tls` feature 顺带提供：
+# tungstenite 的 rustls 依赖是 default-features = false，自身不含任何 provider，
+# 进程级 provider 缺失时 rustls 会在**运行时 panic**（不是返回错误），wss 会直接崩。
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "2", features = ["tls", "native-certs", "proxy-from-env"] }
 png = "0.17"
 base64 = "0.22"
 aes-gcm = "0.10"

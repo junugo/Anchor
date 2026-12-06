@@ -46,6 +46,18 @@ use wm::WindowManager;
 fn main() {
     filelog::init();
     install_panic_hook();
+    // rustls 进程级 provider 必须在任何 TLS 连接前装好：tungstenite 自身不带 provider，
+    // 缺失时 rustls 会 panic（不是返回错误）。幂等，重复调用安全。
+    update::install_crypto_provider();
+
+    // 更新器模式必须在单实例互斥**之前**分流：该进程的职责就是等旧进程退出，
+    // 若先取互斥锁会因旧进程仍持有而立即 exit(0)，替换永远不会发生。
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(updater_args) = update::parse_updater_args(&args) {
+            update::run_updater(&updater_args);
+        }
+    }
 
     let _instance = match acquire_single_instance() {
         Some(h) => h,
@@ -54,6 +66,10 @@ fn main() {
             exit(0);
         }
     };
+
+    // 上次自动更新会把旧映像改名为 <exe>.old.exe；那时被更新器进程占用无法删除，
+    // 现在旧进程已退出，顺手清理
+    update::cleanup_stale_old_exe();
 
     log::info!("Anchor desktop-rs 启动（slint）");
 

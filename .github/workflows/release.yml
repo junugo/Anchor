@@ -27,6 +27,22 @@ jobs:
         with:
           workspaces: apps/desktop-rs
 
+      # 版本一致性闸门：客户端用 CARGO_PKG_VERSION（编译期固化自 Cargo.toml）判断是否有新版，
+      # 而 CI 按 tag 名给产物改名。两者不一致会导致「新版装上了但仍报有新版」的无限更新循环：
+      # 产物名是 2.2.0、SHA256SUMS 也是 2.2.0，客户端却仍以 2.1.0 自居。
+      # 同时校验 apps/web/package.json（服务器 SERVER_VERSION 来源）与 tag 一致。
+      - name: 校验 tag 与各处版本号一致
+        shell: bash
+        run: |
+          tag_ver="${GITHUB_REF_NAME#v}"
+          dt_ver=$(grep -m1 '^version' apps/desktop-rs/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          web_ver=$(grep -m1 '"version"' apps/web/package.json | sed -E 's/.*"(.*)".*/\1/')
+          echo "tag=$tag_ver desktop=$dt_ver web=$web_ver"
+          if [ "$tag_ver" != "$dt_ver" ] || [ "$tag_ver" != "$web_ver" ]; then
+            echo "::error::版本不一致：tag=$tag_ver desktop(Cargo.toml)=$dt_ver web(package.json)=$web_ver。请先同步版本号再打 tag"
+            exit 1
+          fi
+
       - name: cargo build --release
         working-directory: apps/desktop-rs
         run: cargo build --release
