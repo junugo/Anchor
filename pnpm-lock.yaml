@@ -118,6 +118,9 @@ importers:
       '@anchor/utils':
         specifier: workspace:*
         version: link:../../packages/utils
+      better-sqlite3:
+        specifier: ^12.10.0
+        version: 12.10.0
       drizzle-orm:
         specifier: ^0.31.0
         version: 0.31.4(@types/better-sqlite3@7.6.13)(@types/react@18.3.31)(better-sqlite3@12.10.0)(react@18.3.1)

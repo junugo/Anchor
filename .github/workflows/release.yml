@@ -31,17 +31,25 @@ jobs:
       # 而 CI 按 tag 名给产物改名。两者不一致会导致「新版装上了但仍报有新版」的无限更新循环：
       # 产物名是 2.2.0、SHA256SUMS 也是 2.2.0，客户端却仍以 2.1.0 自居。
       # 同时校验 apps/web/package.json（服务器 SERVER_VERSION 来源）与 tag 一致。
+      # 扩展端同理：Chrome 选项页用 manifest 版本（wxt 取自 package.json）与 GitHub latest 比对，
+      # VS Code 用 package.json 判断升级；移动端 UpdateChecker 用 BuildConfig.VERSION_NAME（取自 build.gradle）。
+      # 漏改任一处都会让「已装最新版仍提示有新版本」。
       - name: 校验 tag 与各处版本号一致
         shell: bash
         run: |
           tag_ver="${GITHUB_REF_NAME#v}"
           dt_ver=$(grep -m1 '^version' apps/desktop-rs/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
           web_ver=$(grep -m1 '"version"' apps/web/package.json | sed -E 's/.*"(.*)".*/\1/')
-          echo "tag=$tag_ver desktop=$dt_ver web=$web_ver"
-          if [ "$tag_ver" != "$dt_ver" ] || [ "$tag_ver" != "$web_ver" ]; then
-            echo "::error::版本不一致：tag=$tag_ver desktop(Cargo.toml)=$dt_ver web(package.json)=$web_ver。请先同步版本号再打 tag"
-            exit 1
-          fi
+          chrome_ver=$(grep -m1 '"version"' apps/chrome-ext/package.json | sed -E 's/.*"(.*)".*/\1/')
+          vscode_ver=$(grep -m1 '"version"' apps/vscode-ext/package.json | sed -E 's/.*"(.*)".*/\1/')
+          mobile_ver=$(grep -m1 'versionName' apps/mobile/android/app/build.gradle | sed -E "s/.*'([^']*)'.*/\1/")
+          echo "tag=$tag_ver desktop=$dt_ver web=$web_ver chrome=$chrome_ver vscode=$vscode_ver mobile=$mobile_ver"
+          for pair in "desktop(Cargo.toml)=$dt_ver" "web(apps/web/package.json)=$web_ver" "chrome(apps/chrome-ext/package.json)=$chrome_ver" "vscode(apps/vscode-ext/package.json)=$vscode_ver" "mobile(apps/mobile/android/app/build.gradle)=$mobile_ver"; do
+            if [ "$tag_ver" != "${pair#*=}" ]; then
+              echo "::error::版本不一致：tag=$tag_ver ${pair}。请先同步版本号再打 tag"
+              exit 1
+            fi
+          done
 
       - name: cargo build --release
         working-directory: apps/desktop-rs
