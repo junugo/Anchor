@@ -4,6 +4,7 @@ import test from 'node:test'
 import {
   bannerText,
   canTriggerUpdate,
+  shouldReloadAfterUpdate,
   shouldShowBanner,
   stageLabel,
   type BannerProgress,
@@ -112,4 +113,20 @@ test('canTriggerUpdate：运行中禁用；有新版或失败可点；全静止�
   assert.equal(canTriggerUpdate({ updateAvailable: true, progress: IDLE }), true)
   assert.equal(canTriggerUpdate({ updateAvailable: false, progress: FAILED }), true)
   assert.equal(canTriggerUpdate({ updateAvailable: false, progress: IDLE }), false)
+})
+
+test('shouldReloadAfterUpdate：仅当成功且运行版本尚未跟上时刷新', () => {
+  const success: BannerProgress = { ...IDLE, state: 'success', toTag: 'v2.1.0' }
+  // 更新完成、web 尚未重启 → 刷新拿新版本
+  assert.equal(shouldReloadAfterUpdate(success, '2.0.0'), true)
+  // 重启后版本已一致 → 状态文件里的 success 残留不再触发（防无限循环刷新）
+  assert.equal(shouldReloadAfterUpdate(success, '2.1.0'), false)
+  assert.equal(shouldReloadAfterUpdate(success, 'v2.1.0'), false)
+  // 无状态 / 失败 / 无 toTag → 不刷新
+  assert.equal(shouldReloadAfterUpdate(IDLE, '2.0.0'), false)
+  assert.equal(shouldReloadAfterUpdate(FAILED, '2.0.0'), false)
+  assert.equal(shouldReloadAfterUpdate({ ...IDLE, state: 'success', toTag: null }, '2.0.0'), false)
+  // 「已是最新」的空更新（fromTag == toTag）→ 版本一致，不刷新
+  const noopSuccess: BannerProgress = { ...IDLE, state: 'success', toTag: 'v2.1.0', message: '已是最新版本' }
+  assert.equal(shouldReloadAfterUpdate(noopSuccess, '2.1.0'), false)
 })

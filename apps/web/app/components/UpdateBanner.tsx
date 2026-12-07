@@ -5,6 +5,7 @@ import { ArrowUpCircle, Loader2, RefreshCw, X } from 'lucide-react'
 import {
   bannerText,
   canTriggerUpdate,
+  shouldReloadAfterUpdate,
   shouldShowBanner,
   type BannerProgress,
 } from '@/lib/update/banner'
@@ -100,16 +101,17 @@ export function UpdateBanner() {
     }
   }, [fetchOnce, schedulePoll])
 
-  // 更新成功后整页刷新一次（只刷一次，避免循环）
-  const progressState = info?.progress.state
+  // 更新成功后整页刷新一次（只刷一次，避免循环）；仅当运行版本尚未跟上时才刷，
+  // 状态文件里的历史 success 残留不会再触发刷新
+  const successNeedsReload = info ? shouldReloadAfterUpdate(info.progress, info.current) : false
   useEffect(() => {
-    if (progressState !== 'success' || reloadedOnce) return
+    if (!successNeedsReload || reloadedOnce) return
     const t = setTimeout(() => {
       setReloadedOnce(true)
       window.location.reload()
     }, 1500)
     return () => clearTimeout(t)
-  }, [progressState, reloadedOnce])
+  }, [successNeedsReload, reloadedOnce])
 
   async function triggerUpdate(force: boolean) {
     setStarting(true)

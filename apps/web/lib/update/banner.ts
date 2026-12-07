@@ -71,6 +71,16 @@ export function bannerText(opts: {
   return `当前 ${opts.current}`
 }
 
+/**
+ * 更新成功后是否需要整页刷新。仅当「已更新到的版本 ≠ 当前运行版本」时才刷——
+ * 即更新完成但 web 进程尚未重启的窗口期。状态文件里的 success 是终态残留
+ * （重启后版本已一致），不刷新，避免每次打开页面都被无限循环刷新。
+ */
+export function shouldReloadAfterUpdate(progress: BannerProgress, current: string): boolean {
+  if (progress.state !== 'success') return false
+  return !!progress.toTag && progress.toTag !== `v${current}` && progress.toTag !== current
+}
+
 /** 是否显示「更新」按钮：有新版，或上次失败允许重试；正在跑时不显示 */
 export function canTriggerUpdate(opts: {
   updateAvailable: boolean
