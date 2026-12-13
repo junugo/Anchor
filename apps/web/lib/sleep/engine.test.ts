@@ -138,7 +138,7 @@ test('防抖动：观察窗超时返回 sleeping 后 last_awake_at 推进，陈�
   }
 })
 
-test('wake_observing 中用户点「我醒了」→ 回 curfew（T0 带内），sleep_end=首个活动时刻，wakeup_confirmed_at 落库', () => {
+test('wake_observing 中用户点「我醒了」（夜醒，睡 11 分钟）→ 回 curfew，sleep_end=首个活动时刻', () => {
   const { dir, db } = tempDb('click-then-woke')
   try {
     reportSleepStart(db, T0) // 23:00 点睡
@@ -149,13 +149,36 @@ test('wake_observing 中用户点「我醒了」→ 回 curfew（T0 带内），
 
     const respondAt = T0 + 800
     const s = respondWakeConfirm(db, respondAt, true, 'T0') // 点「我醒了」，时钟在 T0 带内
-    assert.equal(s.phase, 'curfew') // 回宵禁窗口，干预照常
+    assert.equal(s.phase, 'curfew') // 夜醒（<3h）→ 回宵禁窗口，干预照常
     assert.equal(s.last_awake_at, respondAt)
     assert.equal(s.wake_first_activity_at, null)
     assert.equal(s.wake_observe_until_at, null)
     const circ = db.select().from(circadianLogs).where(eq(circadianLogs.date, DATE)).get()
     assert.equal(circ?.sleep_end, T0 + 700) // sleep_end = 首个强活动时刻
     assert.equal(circ?.wakeup_confirmed_at, respondAt)
+  } finally {
+    closeDb(db); fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('晨间起床（睡满 7h）即使仍在 T0 带内 → cleared，不再被灰屏挡住', () => {
+  const { dir, db } = tempDb('morning-wake-clears')
+  try {
+    // 05:30 睡、12:30 起 —— 正是 2026-12 作息漂移的真实形态
+    const sleepAt = T0
+    reportSleepStart(db, sleepAt)
+    db.insert(circadianLogs).values({ date: DATE, sleep_start: sleepAt, meals_count: 0, left_room_count: 0 }).run()
+    const wakeAt = sleepAt + 7 * 3600
+    seedLog(db, 'screen_unlock', wakeAt) // 起床第一个强活动 → wake_observing
+    tickSleepStateMachine(db, wakeAt, params, false, 'T0')
+    assert.equal(getTodaySession(db, wakeAt).phase, 'wake_observing')
+
+    // 观察窗内第二个强活动 → 自动确认起床（仍传 T0：时钟还在保护带内）
+    seedLog(db, 'window_active', wakeAt + 120)
+    tickSleepStateMachine(db, wakeAt + 180, params, false, 'T0')
+    const s = getTodaySession(db, wakeAt + 180)
+    assert.equal(s.phase, 'cleared', '睡满 3h 的起床不得再回 curfew')
+    assert.equal(s.clear_reason, 'wakeup_auto')
   } finally {
     closeDb(db); fs.rmSync(dir, { recursive: true, force: true })
   }

@@ -760,10 +760,14 @@ function tickWakeObserving(db: Db, session: SunsetSession, params: SleepParams, 
 /**
  * wake_observing 确认起床的统一出口（观察窗第二个强活动 / 用户点「我醒了」/ wakeup:verified）。
  * - 写 sleep_end = 首个强活动时刻（wakeup_confirmed_at 同步写，压制时钟宵禁至下次预测入睡）
- * - 相位去向按时钟：仍在 T0 带 [bedtime, bedtime+8h) 内 → 回 curfee（宵禁/灰屏继续，
- *   与「还没睡」语义一致）；已出 T0 带 → cleared（白天活动，宵禁不再拉起）
+ * - 相位去向按**睡了多久**判定（不再只看时钟相位）：
+ *   · 短睡（< WAKE_OBSERVE_SHORT_LIMIT_S）且仍在 T0 带内 → 回 curfee（夜醒，宵禁继续）
+ *   · 长睡（≥ 3h）→ cleared：这就是晨间起床，无论时钟是否还在保护带内
  *
- * 时钟相位由调用方传入（tick 内部直接调用时由 sunset.ts 计算；WS 路由由 /api/status 上下文提供）。
+ * 旧逻辑只看 clockPhase === 'T0' 就把人送回 curfew，对「05:30 睡、11:00 起」这种
+ * 晚起作息是灾难——用户确认起床后仍被灰屏挡住，只能手动点「宵禁破解」
+ * （2026-12 实测：12-11 13:43、12-12 09:39、12-13 11:37 全都是这个路径）。
+ *
  * 传 null 时保守按「在 T0 带内」处理（回 curfee），避免深夜误判 cleared 后又被 T0 拉回。
  */
 export function resolveWakeObserving(
@@ -790,8 +794,12 @@ export function resolveWakeObserving(
     }
   }
 
-  // 相位去向：按时钟相位判定（T0 带内 → curfee；带外 → cleared）
-  if (clockPhase === 'T0') {
+  // 睡了多久：与夜醒/晨起的判定同一口径（见 tickSleeping 的观察窗档位）
+  const sleptS = sleepStart != null ? firstActivityAt - sleepStart : 0
+  const isMorningWake = sleptS >= WAKE_OBSERVE_SHORT_LIMIT_S
+
+  // 相位去向：晨间起床优先判 cleared；夜醒且仍在 T0 带内才回 curfee
+  if (clockPhase === 'T0' && !isMorningWake) {
     return updateSession(db, session.date, {
       phase: 'curfew',
       cleared_at: null,
