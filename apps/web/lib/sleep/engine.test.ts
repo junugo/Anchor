@@ -164,11 +164,22 @@ test('wake_observing 中用户点「我醒了」（夜醒，睡 11 分钟）→ 
 test('晨间起床（睡满 7h）即使仍在 T0 带内 → cleared，不再被灰屏挡住', () => {
   const { dir, db } = tempDb('morning-wake-clears')
   try {
-    // 05:30 睡、12:30 起 —— 正是 2026-12 作息漂移的真实形态
+    // 05:30 睡、12:30 起 —— 正是 2026-12 作息漂移的真实形态。
+    // 会话行用 wakeAt 的归属日显式创建：reportSleepStart 以「入睡时刻」算 date，
+    // 而 T0+7h 可能跨过 12:00 分界落到另一行（CI/UTC 下必现），
+    // 因此这里直接落一条 sleeping 行，避免依赖真实时钟与分界时刻的耦合。
     const sleepAt = T0
-    reportSleepStart(db, sleepAt)
-    db.insert(circadianLogs).values({ date: DATE, sleep_start: sleepAt, meals_count: 0, left_room_count: 0 }).run()
     const wakeAt = sleepAt + 7 * 3600
+    const sessionDate = sessionDateKey(wakeAt * 1000)
+    db.insert(sunsetSessions).values({
+      date: sessionDate, phase: 'sleeping',
+      sleep_start_reported_at: sleepAt, sleep_start_at: sleepAt, last_awake_at: sleepAt,
+      created_at: sleepAt, updated_at: sleepAt,
+    }).run()
+    db.insert(circadianLogs).values({
+      date: sessionDateKey(sleepAt * 1000), sleep_start: sleepAt, meals_count: 0, left_room_count: 0,
+    }).run()
+
     seedLog(db, 'screen_unlock', wakeAt) // 起床第一个强活动 → wake_observing
     tickSleepStateMachine(db, wakeAt, params, false, 'T0')
     assert.equal(getTodaySession(db, wakeAt).phase, 'wake_observing')
