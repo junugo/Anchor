@@ -23,6 +23,31 @@ const PRIOR_LOOKBACK_DAYS = 30
 const BAND_THRESHOLD = 0.5
 /** 单次睡眠超过 16h 视为脏数据，不参与先验（正常睡眠 ≤ 12h，留余量） */
 const MAX_SLEEP_DURATION_MINUTES = 16 * 60
+/**
+ * 单晚进入先验的最长覆盖。脏记录会把 sleep_end 记成「长时间静默后第一个活动时刻」，
+ * 把先验带一路拖到傍晚（2026-12 实测：08:58–20:24 的 11.4h 段让学习带涨到
+ * 08:30–19:00）。先验只需学「入睡后的一段」，超长尾巴不计入。
+ */
+const MAX_LEARN_SLEEP_MINUTES = 10 * 60
+/**
+ * T0 保护带跨度上限：保护带的语义是「睡眠期」，超过 10h 必然是不可信数据。
+ * 学习带终点被污染时绝不无限外推，宁可按上限截断。
+ */
+const MAX_T0_SPAN_MINUTES = 10 * 60
+/** 无可用学习带时的 T0 默认跨度 */
+const DEFAULT_T0_SPAN_MINUTES = 8 * 60
+/**
+ * 学习带与倒数锚点的对齐容忍：只有学习带**也认为**同一时间入睡（起点差 ≤ 该值），
+ * 才采信它的终点。否则说明学习带被污染或已漂移，T0 退回「锚点 + 默认跨度」。
+ * 混搭「配置起点 + 学习终点」会把 8h 保护带撑成 12.5h（2026-12 事故根因）。
+ */
+const BAND_ALIGN_TOLERANCE_MINUTES = 90
+
+/** 环形带符号差（分钟，正 = to 在 from 之后），local 避免与 progressive 耦合 */
+function ringDelta(from: number, to: number): number {
+  const DAY = 24 * 60
+  return ((((to - from + DAY / 2) % DAY) + DAY) % DAY) - DAY / 2
+}
 
 export type SleepPrior = number[] // 48 维，0–1
 
@@ -49,9 +74,12 @@ export function buildSleepPrior(db: Db, nowMs = Date.now(), excludeDate?: string
   for (const row of rows) {
     const dayStartS = userZonedTimeToUtc(row.date, 0)
     const startMin = (row.sleep_start! - dayStartS) / 60
-    const endMin = (row.sleep_end! - dayStartS) / 60
-    const durationMin = endMin - startMin
+    const recordedEndMin = (row.sleep_end! - dayStartS) / 60
+    const durationMin = recordedEndMin - startMin
     if (durationMin <= 0 || durationMin > MAX_SLEEP_DURATION_MINUTES) continue
+    // 单晚覆盖封顶：超长尾巴（sleep_end 被记成很久之后的活动时刻）不参与学习，
+    // 避免把先验带拖进白天
+    const endMin = Math.min(recordedEndMin, startMin + MAX_LEARN_SLEEP_MINUTES)
 
     const ageDays = (nowMs - new Date(`${row.date}T12:00:00`).getTime()) / (24 * 60 * 60 * 1000)
     const weight = Math.pow(0.5, Math.max(0, ageDays) / PRIOR_HALF_LIFE_DAYS)
@@ -193,10 +221,20 @@ export function resolveSunsetAnchor(db: Db, nowMs = Date.now(), bandOverride?: P
     startMinutes = config.target_bedtime_minutes
   }
 
-  // T0 保护带终点仍取学习值（若有）；钳制被推迟的锚不得让带退化（end 须晚于 start 至少 1h）
-  let endMinutes = band.fromHistory ? band.endMinutes : (startMinutes + 8 * 60) % (24 * 60)
-  const forwardSpan = (endMinutes - startMinutes + 24 * 60) % (24 * 60)
-  if (forwardSpan < 60) endMinutes = (startMinutes + 8 * 60) % (24 * 60)
+  // T0 保护带终点：只有学习带与锚点起点对齐（说明它描述的就是这一觉）才采信其终点；
+  // 否则退回「锚点 + 默认 8h」。最后再按 MAX_T0_SPAN 截断，保证保护带永远是睡眠期语义。
+  const defaultEnd = (startMinutes + DEFAULT_T0_SPAN_MINUTES) % (24 * 60)
+  let endMinutes = defaultEnd
+  if (band.fromHistory && Math.abs(ringDelta(startMinutes, band.startMinutes)) <= BAND_ALIGN_TOLERANCE_MINUTES) {
+    endMinutes = band.endMinutes
+  }
+  // 带跨度不足 1h 或被撑得过长都不可信：退化回默认带 / 截断到上限
+  const span = (endMinutes - startMinutes + 24 * 60) % (24 * 60)
+  if (span < 60) {
+    endMinutes = defaultEnd
+  } else if (span > MAX_T0_SPAN_MINUTES) {
+    endMinutes = (startMinutes + MAX_T0_SPAN_MINUTES) % (24 * 60)
+  }
 
   return { startMinutes, endMinutes, mode, bandStart: band.startMinutes, bandEnd: band.endMinutes, fromHistory: band.fromHistory }
 }

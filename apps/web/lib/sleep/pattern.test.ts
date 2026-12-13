@@ -119,16 +119,60 @@ function anchorFixture(name: string) {
   return { dir, db, nowMs }
 }
 
-test('resolveSunsetAnchor：config_hard 有历史也锚配置时间，带终点仍取学习值', () => {
+test('resolveSunsetAnchor：config_hard 带与锚对齐时才采信学习终点', () => {
   const { dir, db, nowMs } = anchorFixture('anchor-hard')
   try {
-    updateSunsetConfig({ target_bedtime_minutes: 300, anchor_mode: 'config_hard' })
+    // 配置 03:30（210）与学习带起点 03:00（180）对齐（差 30min ≤ 容忍 90min）
+    updateSunsetConfig({ target_bedtime_minutes: 210, anchor_mode: 'config_hard' })
     const a = resolveSunsetAnchor(db, nowMs)
-    assert.equal(a.startMinutes, 300)
-    assert.equal(a.endMinutes, 360)
+    assert.equal(a.startMinutes, 210)
+    assert.equal(a.endMinutes, 360) // 学习带终点 06:00 被采信
     assert.equal(a.mode, 'config_hard')
     assert.equal(a.fromHistory, true)
     assert.equal(a.bandStart, 180)
+  } finally {
+    closeDb(db); fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('resolveSunsetAnchor：带起点与锚错位时不混搭学习终点（T0 退回锚+8h）', () => {
+  const { dir, db, nowMs } = anchorFixture('anchor-misaligned')
+  try {
+    // 配置 05:00（300）与学习带起点 03:00（180）错位 120min → 不得把 06:00 当终点；
+    // 更坏的情况是「配置 06:00 + 污染带终点 18:30」撑成 12.5h 白天宵禁（2026-12 事故）
+    updateSunsetConfig({ target_bedtime_minutes: 300, anchor_mode: 'config_hard' })
+    const a = resolveSunsetAnchor(db, nowMs)
+    assert.equal(a.startMinutes, 300)
+    assert.equal(a.endMinutes, 300 + 8 * 60)
+  } finally {
+    closeDb(db); fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('resolveSunsetAnchor：学习带终点被污染到傍晚时 T0 跨度封顶 10h', () => {
+  const { dir, db } = tempDb('anchor-polluted')
+  try {
+    // 复现 2026-12 事故：连续多天记录成 09:00–次日 08:30
+    for (const back of [0, 1, 2, 3, 4, 5]) seedSleep(db, daysAgo(back), 9 * 60, 24 * 60 + 8 * 60 + 30)
+    const nowMs = userZonedTimeToUtc(getUserDateStr(Date.now()), 0) * 1000
+    updateSunsetConfig({ target_bedtime_minutes: 9 * 60, anchor_mode: 'config_hard' })
+    const a = resolveSunsetAnchor(db, nowMs)
+    assert.equal(a.startMinutes, 9 * 60)
+    const span = (a.endMinutes - a.startMinutes + 24 * 60) % (24 * 60)
+    assert.ok(span <= 10 * 60, `T0 跨度 ${span}min 超过 10h 上限`)
+  } finally {
+    closeDb(db); fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('buildSleepPrior：超长睡眠尾巴不计入先验（单晚封顶 10h）', () => {
+  const { dir, db } = tempDb('prior-tail')
+  try {
+    // 记录 09:00–20:30（11.5h，真实目标会记成这种膨胀段）：19:00 之后的尾巴不应进入先验
+    for (const back of [0, 1, 2]) seedSleep(db, daysAgo(back), 9 * 60, 20 * 60 + 30)
+    const prior = buildSleepPrior(db)!
+    assert.ok(prior[Math.floor((12 * 60) / 30)] > 0.9, `12:00 slot=${prior[24]}`)
+    assert.ok(prior[Math.floor((19 * 60 + 30) / 30)] < 0.5, `19:30 slot=${prior[39]}`)
   } finally {
     closeDb(db); fs.rmSync(dir, { recursive: true, force: true })
   }

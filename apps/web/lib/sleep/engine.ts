@@ -76,6 +76,12 @@ export const PASSIVE_SLEEP_WINDOW_MINUTES = 120
  * 静止占比仅 ~0.17 拉低天花板），非睡眠 slot 最高 0.754，0.8 可干净分离。
  */
 const CANDIDATE_SCORE_THRESHOLD = 0.8
+/**
+ * 候选起点回溯上限：找最后一条真实交互的时刻作为入睡近似。作息漂移时检测时刻
+ * 可比真实入睡晚数小时（2026-12：05:30 停手、08:58 才检测到），回溯 6h 足够覆盖；
+ * 再长会把前一天的活动误当起点。
+ */
+const CANDIDATE_LOOKBACK_S = 6 * 60 * 60
 
 /** 会话归属日：跨午夜归前一晚（与 recordSleepStart 一致）。以用户时区 12:00 为界。 */
 export function sessionDateKey(nowMs = Date.now()): string {
@@ -186,6 +192,14 @@ export function computeCurrentSunsetStage(db: Db, clockPhase: ClockPhase, nowS =
     }, nowS)
   }
 
+  // 起床压制进相位计算（2026-12-13 事故根治）：已确认起床的用户，在下次预测入睡点前
+  // 时钟不得把 winddown 解释成宵禁。此前压制只挡 enterCurfeeByClock（相位推进），
+  // 而 winddown + clockPhase=T0 仍直接返回 T0——中午跨午新建 winddown 行后灰屏照样拉起
+  // （12-13 11:37 起床 → 12:00 自动破解）。这里统一按 off 呈现。
+  if (session.phase === 'winddown' && clockPhase != null && isWakeupSuppressed(db, nowS)) {
+    return { stage: 'off', session }
+  }
+
   return { stage: stageForSession(session, clockPhase), session }
 }
 
@@ -250,6 +264,23 @@ export function getRecentPassivePolling(db: Db, sinceS: number): boolean {
     .where(gte(behaviorLogs.logged_at, sinceS))
     .all()
   return rows.some(r => isPassivePollingEvent(r.event_type))
+}
+
+/**
+ * 回溯找 nowS 之前最后一条真实交互的时刻（最多回溯 lookbackS）。
+ * 用于确定被动候选的起点：作息漂移时检测时刻可能比真实入睡晚数小时，
+ * 用「最后活动」才能让 sleep_start 贴近真实（2026-12 事故：记成 08:58，
+ * 实际 05:30 就不动了）。
+ */
+function lastActivityBefore(db: Db, nowS: number, lookbackS: number): number | null {
+  const rows = db
+    .select({ event_type: behaviorLogs.event_type, logged_at: behaviorLogs.logged_at, payload: behaviorLogs.payload })
+    .from(behaviorLogs)
+    .where(gte(behaviorLogs.logged_at, nowS - lookbackS))
+    .orderBy(desc(behaviorLogs.logged_at))
+    .all()
+  const hit = rows.find(r => isStrongUserActivityEvent(r.event_type, r.payload))
+  return hit ? hit.logged_at : null
 }
 
 /** 最近 sinceS 以来最新的入睡候选信号（screen_off / screen_lock）时间 */
@@ -456,9 +487,18 @@ function shouldEnterConfirming(db: Db, session: SunsetSession, params: SleepPara
     if (!gate.inWindow || gate.score < CANDIDATE_SCORE_THRESHOLD) {
       return { enter: false, candidateSince: null }
     }
+    // 真实交互否决（2026-12-13 事故根治）：评分再高，只要 idle 阈值内还有真实交互
+    // 就说明人在用设备——「打分高」通常是学习带被污染（白天睡眠段抬高了先验）或
+    // 静止误读的结果。冷启动路径一直有此检查，识别路径此前缺少，导致上午工作刚
+    // 坐下就被弹「睡了吗」并拉宵禁。
+    const strong = getRecentStrongUserActivity(db, idleThreshold)
+    if (strong.length > 0) return { enter: false, candidateSince: null }
+    // 候选起点取**真实最后一次交互**（长回溯），而不是「检测时刻 − idle」：
+    // 作息漂移时人可能 05:30 就不动了、08:58 才被检测到，用检测时刻会把入睡点
+    // 记晚 3.5h（2026-12 实测）。长回溯找到最后活动 → sleep_start 才贴近真实。
     const candidateSince =
       getRecentCandidateSignal(db, idleThreshold) ??
-      getRecentStrongUserActivity(db, idleThreshold)[0]?.logged_at ??
+      lastActivityBefore(db, nowS, CANDIDATE_LOOKBACK_S) ??
       idleThreshold
     return { enter: true, candidateSince }
   }

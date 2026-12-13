@@ -144,6 +144,30 @@ test('一致：记录与识别重叠 → 不改动，打幂等标记', () => {
   }
 })
 
+test('膨胀尾巴：入睡点一致但时长比超限 → 不判一致，按识别收缩', () => {
+  const { dir, db } = tempDb('inflated-tail')
+  try {
+    const sleepDate = daysAgoStr(2)
+    seedCircadianSleep(db, daysAgoStr(4), 9 * 60, 19 * 60)
+    seedCircadianSleep(db, daysAgoStr(3), 9 * 60, 19 * 60)
+    const win = userZonedTimeToUtc(sleepDate, 12 * 60)
+    // 记录 09:00–次日 01:00（16h，复现 sleep_end 记成「很久之后的活动时刻」）
+    seedCircadianSleep(db, sleepDate, 9 * 60, 24 * 60 + 1 * 60)
+    // 识别只会看到 09:00–12:00 的真实睡眠信号（入睡点一致，差 0）
+    seedNightSleepSignals(db, win, 9 * 60, 12 * 60)
+
+    const result = reconcileSleepDay(db, sleepDate, NOW, true)
+    assert.equal(result.changed, true, result.logs[0])
+    assert.ok(result.logs[0].includes('冲突'), result.logs[0])
+    assert.ok(result.logs[0].includes('时长比'), result.logs[0])
+    const row = db.select().from(circadianLogs).where(eq(circadianLogs.date, sleepDate)).get()!
+    const dur = (row.sleep_end! - row.sleep_start!) / 3600
+    assert.ok(dur < 8, `应收缩到识别时长附近，实际 ${dur}h`)
+  } finally {
+    closeDb(db); fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('窗口未结束：当天不处理', () => {
   const { dir, db } = tempDb('future')
   try {

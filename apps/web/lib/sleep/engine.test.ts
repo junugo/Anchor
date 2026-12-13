@@ -344,6 +344,44 @@ test('起床验证 → cleared(wakeup)，压制后续时间触发', () => {
   }
 })
 
+test('起床后跨午新建 winddown 行撞时钟 T0 → 仍显示 off（2026-12-13 中午被拉回宵禁的回归）', () => {
+  const { dir, db } = tempDb('wakeup-suppress-stage')
+  try {
+    // 11:37 起床验证 → cleared + wakeup_confirmed_at
+    reportSleepStart(db, T0)
+    recordWakeupSession(db, T0 + 7 * 3600)
+
+    // 中午 12:00 跨午：新建次日 winddown 行
+    const nextDayNoon = T0 + 13 * 3600
+    const nextDate = sessionDateKey(nextDayNoon * 1000)
+    db.insert(sunsetSessions).values({ date: nextDate, phase: 'winddown', created_at: nextDayNoon, updated_at: nextDayNoon }).run()
+
+    // 时钟仍落在 T0 带内（06:00 起 10h 保护带覆盖到 16:00）
+    const { stage } = computeCurrentSunsetStage(db, 'T0', nextDayNoon)
+    assert.equal(stage, 'off', '已确认起床后，winddown 行不得被时钟解释成宵禁')
+  } finally {
+    closeDb(db); fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('识别驱动候选：有先验但近期有真实交互 → 不进入 confirming', () => {
+  const { dir, db } = tempDb('recognition-strong-veto')
+  try {
+    // 造先验：过去 3 天都在当前时段睡眠，把 slot 分数顶高
+    for (const back of [1, 2, 3]) {
+      const startS = T0 - back * 86400
+      db.insert(circadianLogs).values({ date: sessionDateKey(startS * 1000), sleep_start: startS, sleep_end: startS + 8 * 3600 }).run()
+    }
+    enterCurfeeByClock(db, T0)
+    // 近期真实交互（idle 阈值 15min 内）
+    seedLog(db, 'code_active', T0 + 40 * 60, { file: 'a.ts' })
+    tickSleepStateMachine(db, T0 + 45 * 60, params, true)
+    assert.notEqual(getTodaySession(db, T0 + 45 * 60).phase, 'confirming', '有真实交互时不得猜睡')
+  } finally {
+    closeDb(db); fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('兜底：curfew 无 sleep_start_at 且时钟窗口已过 → auto_8h 解除', () => {
   const { dir, db } = tempDb('fallback-clear')
   try {

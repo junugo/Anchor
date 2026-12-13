@@ -164,12 +164,15 @@ async function runFullTick(
     runDiaryClassification(db).catch(console.error)
 
     // 睡眠识别对账（专利启发识别 vs 状态机记录）：处理「上一个已完整结束的睡眠日」
-    // （当前睡眠日的窗口要到今日中午才结束，当天不处理）。默认 dry-run 只打报告，
-    // ANCHOR_SLEEP_RECONCILE=apply 才写库——先观察报告质量再开。
+    // （当前睡眠日的窗口要到今日中午才结束，当天不处理）。
+    // 默认 apply：一致性判定已收紧为「重叠 AND 入睡点 AND 时长相容」三条全满足，
+    // 误判风险可控；此前默认 dry-run 导致脏记录从未被清洗，膨胀的 sleep_end 一路
+    // 累积进先验（2026-12 作息漂移事故）。ANCHOR_SLEEP_RECONCILE=dry-run 可回退观察。
     import('./lib/sleep/reconcile')
       .then(m => {
         const sleepDate = getUserSleepDateStr(Date.now() - 24 * 60 * 60 * 1000)
-        const result = m.reconcileSleepDay(db, sleepDate, Date.now(), process.env.ANCHOR_SLEEP_RECONCILE === 'apply')
+        const dryRun = process.env.ANCHOR_SLEEP_RECONCILE === 'dry-run'
+        const result = m.reconcileSleepDay(db, sleepDate, Date.now(), !dryRun)
         for (const line of result.logs) console.log(line)
       })
       .catch(console.error)

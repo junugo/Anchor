@@ -2,30 +2,34 @@ import type { Db } from '@anchor/db'
 import { circadianLogs } from '@anchor/db'
 import { eq } from 'drizzle-orm'
 import { userZonedTimeToUtc } from '../time/user-time'
-import { computeDayFeatures, scoreSlots, smoothScores, assembleSleepSegments, mainSegment, SLOT_COUNT } from './slots'
-import { buildSleepPrior } from './pattern'
 import { updateSleepMetrics } from '../circadian/sleep'
+import { detectPhysicalSleepSegment } from './physical'
 
 /**
- * 离线回溯修正（reconcile）：每日归档时对上一个睡眠日跑 slot 识别，与状态机记录对账。
+ * 离线回溯修正（reconcile）：每日归档时对上一个睡眠日跑识别，与状态机记录对账。
  *
  * 状态机是实时系统，只能依据「当下可见的信号 + 预测窗口」工作，必然有两大类误差：
  * - phantom：无信号时段被猜睡（上学日白天、设备静默），记下了不存在的睡眠；
  * - 漏记：入睡发生在窗口外或信号太弱，状态机没来得及确认，真实睡眠没进记录。
  *
- * reconcile 用全量 slot 特征（事后视角，前后文完整）重识别，以识别结果为准修正
- * circadian_logs。状态机历史行（sunset_sessions）是瞬态，不回溯修改。
+ * 识别**只用物理证据**（灭屏 + 零交互，见 physical.ts），不读个人先验——先验正是
+ * 由待清洗的记录学出来的，用它判对账会形成循环依赖（2026-12 事故：真实 6h 睡眠
+ * 因缺先验分被切成 2h）。
  *
  * 幂等：circadian_logs.sleep_reconciled_at 标记已处理日期；重复运行只产生报告不产生写。
- * 合并窗口：识别段与记录段重叠 > 50%（按较短段计）视为一致。
  */
 
-/** 候选线：与 M3 实时候选阈值一致（0.8 经生产数据标定，见 engine.ts） */
-const RECOG_THRESHOLD = 0.8
-/** 记录与识别的入睡点偏差在 90min 内也视为一致（slot 粒度 30min 的固有误差） */
+/** 记录与识别的入睡点偏差在 90min 内视为接近（slot 粒度 30min 的固有误差） */
 const START_TOLERANCE_S = 90 * 60
-/** 漏记回填的最短睡眠：少于 2 个 slot（1h）的段不下结论（可能是静置） */
-const MIN_BACKFILL_SLOTS = 2
+/** 漏记回填的最短睡眠：少于 3 个 slot（1.5h）的段不下结论（可能是静置） */
+const MIN_BACKFILL_SLOTS = 3
+/**
+ * 时长相容比：记录时长 / 识别时长须落在 [1/R, R] 才算一致。
+ * 此前一致性只查「重叠 OR 入睡点偏差」，于是「记录 08:58–20:24（11.4h）vs
+ * 识别 08:30–12:00（3.5h）」被判为一致（入睡点差 3 分钟），膨胀的睡眠尾巴
+ * 一路喂进先验，把学习带拖到傍晚（2026-12 事故）。时长须同量级才算一致。
+ */
+const DURATION_RATIO_TOLERANCE = 2
 
 export interface ReconcileResult {
   logs: string[]
@@ -55,11 +59,8 @@ export function reconcileSleepDay(db: Db, sleepDate: string, nowMs = Date.now(),
     return { logs: [`[reconcile] ${sleepDate} 已处理过，跳过`], changed: false }
   }
 
-  const features = computeDayFeatures(db, windowStartS)
-  const prior = buildSleepPrior(db, nowMs, sleepDate)
-  const scores = smoothScores(scoreSlots(features, prior, undefined, SLOT_COUNT / 2))
-  const segments = assembleSleepSegments(windowStartS, scores, RECOG_THRESHOLD, 1)
-  const recognized = mainSegment(segments)
+  // 识别只用物理证据（灭屏 + 零交互），不读先验——见文件头注释
+  const recognized = detectPhysicalSleepSegment(db, sleepDate)
 
   const recStart = existing?.sleep_start ?? null
   const recEnd = existing?.sleep_end ?? null
@@ -74,7 +75,7 @@ export function reconcileSleepDay(db: Db, sleepDate: string, nowMs = Date.now(),
     if (recognized.slotCount < MIN_BACKFILL_SLOTS) {
       logs.push(`[reconcile] ${sleepDate} 识别到 ${recognized.slotCount} slot 短段（<${MIN_BACKFILL_SLOTS}），不足以回填：${fmt(recognized.startS)}–${fmt(recognized.endS)}`)
     } else {
-      logs.push(`[reconcile] ${sleepDate} 漏记睡眠，回填：${fmt(recognized.startS)}–${fmt(recognized.endS)}（${recognized.slotCount} slot，均分 ${recognized.avgScore.toFixed(2)}）`)
+      logs.push(`[reconcile] ${sleepDate} 漏记睡眠，回填：${fmt(recognized.startS)}–${fmt(recognized.endS)}（${recognized.slotCount} slot）`)
       changed = true
       if (apply) {
         backfillSleep(db, sleepDate, recognized.startS, recognized.endS, nowMs)
@@ -91,14 +92,27 @@ export function reconcileSleepDay(db: Db, sleepDate: string, nowMs = Date.now(),
         .run()
     }
   } else {
-    // ── 双方都有：一致性判定 ──
+    // ── 双方都有：一致性判定（三条全满足才算一致）──
+    // 1) 有重叠  2) 入睡点接近  3) 时长相容
+    // 只查 1/2 会让膨胀的睡眠尾巴（sleep_end 被记成很久之后的活动时刻）蒙混过关。
     const overlap = Math.min(recEnd!, recognized!.endS) - Math.max(recStart!, recognized!.startS)
     const shortSide = Math.min(recEnd! - recStart!, recognized!.endS - recognized!.startS)
     const startDelta = Math.abs(recStart! - recognized!.startS)
-    if (overlap > 0 && (overlap >= shortSide * 0.5 || startDelta <= START_TOLERANCE_S)) {
-      logs.push(`[reconcile] ${sleepDate} 一致：记录 ${fmt(recStart!)}–${fmt(recEnd!)}，识别 ${fmt(recognized!.startS)}–${fmt(recognized!.endS)}（偏差 ${Math.round(startDelta / 60)}min）`)
+    const recDur = recEnd! - recStart!
+    const recogDur = recognized!.endS - recognized!.startS
+    const ratio = recDur > 0 && recogDur > 0 ? recDur / recogDur : 0
+    const startOk = startDelta <= START_TOLERANCE_S
+    const durationOk = ratio >= 1 / DURATION_RATIO_TOLERANCE && ratio <= DURATION_RATIO_TOLERANCE
+    const overlapOk = overlap > 0 && overlap >= shortSide * 0.5
+    if (overlapOk && startOk && durationOk) {
+      logs.push(`[reconcile] ${sleepDate} 一致：记录 ${fmt(recStart!)}–${fmt(recEnd!)}，识别 ${fmt(recognized!.startS)}–${fmt(recognized!.endS)}（偏差 ${Math.round(startDelta / 60)}min，时长比 ${ratio.toFixed(2)}）`)
     } else {
-      logs.push(`[reconcile] ${sleepDate} 冲突：记录 ${fmt(recStart!)}–${fmt(recEnd!)}，识别 ${fmt(recognized!.startS)}–${fmt(recognized!.endS)}（零重叠），以识别为准修正`)
+      const why = [
+        !overlapOk && '重叠不足',
+        !startOk && `入睡点差 ${Math.round(startDelta / 60)}min`,
+        !durationOk && `时长比 ${ratio.toFixed(2)} 超出 [${(1 / DURATION_RATIO_TOLERANCE).toFixed(1)}, ${DURATION_RATIO_TOLERANCE}]`,
+      ].filter(Boolean).join('，')
+      logs.push(`[reconcile] ${sleepDate} 冲突：记录 ${fmt(recStart!)}–${fmt(recEnd!)}，识别 ${fmt(recognized!.startS)}–${fmt(recognized!.endS)}（${why}），以识别为准修正`)
       changed = true
       if (apply) {
         backfillSleep(db, sleepDate, recognized!.startS, recognized!.endS, nowMs)
