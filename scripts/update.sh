@@ -253,19 +253,44 @@ fi
 # - 生产模式（NODE_ENV=production）需要先 next build，否则 next start 无产物可用。
 # - 开发模式（pm2 用 tsx 直接跑 server.ts 且未设 NODE_ENV）由 Next 按需编译，
 #   构建纯属浪费，还会引入构建失败风险，因此跳过。
-# 探测优先级：ENV_FILE 显式声明 > 运行中进程的真实环境 > 当前 shell 环境变量。
+# 探测优先级：ENV_FILE 显式声明 > PM2 守护进程（pm2 jlist） > /proc/<pid>/environ
+#   > 已有生产构建产物（apps/web/.next/BUILD_ID） > 当前 shell 环境变量。
 # 实测 `pm2 env <app>` 在 cron 风格的极简 shell 里会报 "Modules with id ... not found"，
-# 因此直接读 /proc/<pid>/environ 最可靠。
+# 而宝塔等面板的安全策略又会拦截读取 /proc/<pid>/environ（Permission denied）。
+# 若只依赖 /proc，会把生产模式误判为开发模式而跳过 next build，导致代码已检出但 .next
+# 仍是旧构建（如 /api/version 仍返回旧版本号）。
+# pm2 jlist 走本地 RPC 读取 pm2_env.NODE_ENV，不受 /proc 权限限制；
+# Next 开发模式不生成 BUILD_ID，存在该文件说明此前跑的是生产构建，宁可重建也不能留旧产物。
 detect_service_node_env() {
+  local v
   if [ -n "${ENV_FILE:-}" ] && [ -f "$ENV_FILE" ]; then
-    local v
     v="$(grep -E '^NODE_ENV=' "$ENV_FILE" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '\"'\'' ' || true)"
     if [ -n "$v" ]; then
       printf '%s' "$v"
       return
     fi
   fi
-  # 生产进程：pm2 用 tsx 跑 apps/web/server.ts，按 cwd 匹配避免抓到 update.sh 自己
+
+  # 1. 优先询问 PM2 守护进程（按 PM2_APP 精确匹配，与第 7 步 restart 的目标一致）
+  if command -v pm2 >/dev/null 2>&1; then
+    v="$(pm2 jlist 2>/dev/null | PM2_APP_NAME="$PM2_APP" node -e '
+      let s = "";
+      process.stdin.on("data", (d) => { s += d });
+      process.stdin.on("end", () => {
+        try {
+          const app = JSON.parse(s).find((p) => p && p.name === process.env.PM2_APP_NAME);
+          const v = app && app.pm2_env && app.pm2_env.NODE_ENV;
+          if (v) process.stdout.write(String(v));
+        } catch {}
+      });
+    ' 2>/dev/null || true)"
+    if [ -n "$v" ]; then
+      printf '%s' "$v"
+      return
+    fi
+  fi
+
+  # 2. 回退读运行中进程的真实环境：pm2 用 tsx 跑 apps/web/server.ts，按 cwd 匹配避免抓到 update.sh 自己
   local pid
   for pid in $(pgrep -f 'apps/web/server\.ts|server\.ts' 2>/dev/null || true); do
     [ "$pid" = "$$" ] && continue
@@ -275,13 +300,18 @@ detect_service_node_env() {
       */apps/web) ;;
       *) continue ;;
     esac
-    local v
     v="$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -E '^NODE_ENV=' | head -1 | cut -d= -f2- || true)"
     if [ -n "$v" ]; then
       printf '%s' "$v"
       return
     fi
   done
+
+  # 3. 环境变量与 /proc 均不可知时，若已存在生产构建产物则按生产模式重建，避免静默沿用旧 .next
+  if [ -z "${NODE_ENV:-}" ] && [ -f "apps/web/.next/BUILD_ID" ]; then
+    printf 'production'
+    return
+  fi
   printf '%s' "${NODE_ENV:-}"
 }
 
